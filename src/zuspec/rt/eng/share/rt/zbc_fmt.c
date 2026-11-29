@@ -36,14 +36,18 @@ static void pad(buf_t *b, const spec_t *sp, const char *s, uint32_t n) {
     if (has(sp, '-')) put_rep(b, ' ', fill);
 }
 
-static void render_int(buf_t *b, const spec_t *sp, uint64_t v, uint32_t width) {
+/* %d reads a signed value as signed; an unsigned one converts (21.1.1 c) to a
+ * signed type wide enough to keep it, as SystemVerilog's %d, so it prints as
+ * its non-negative value. The other integer formats read it unsigned. */
+static void render_int(buf_t *b, const spec_t *sp, uint64_t v, uint32_t width,
+                       int is_signed) {
     if (width < 1) width = 1;
     if (width > 64) width = 64;
     uint64_t mask = width == 64 ? ~(uint64_t)0 : (((uint64_t)1 << width) - 1);
     v &= mask;
     int neg = 0;
     uint64_t mag = v;
-    if (sp->conv == 'd' && (v >> (width - 1)) & 1) {
+    if (sp->conv == 'd' && is_signed && (v >> (width - 1)) & 1) {
         neg = 1;
         mag = (~v + 1) & mask;
         if (mag == 0) mag = (uint64_t)1 << (width - 1);    /* the most negative */
@@ -164,8 +168,8 @@ int zbc_format_message(const zbc_image_t *img, uint32_t msg_idx,
             render_float(&b, &sp, v);
         } else if (strchr("duxXobB", sp.conv)) {
             if (a->kind == ZBC_MSG_STRING || a->kind == ZBC_MSG_FLOAT) return -1;
-            if (a->kind == ZBC_MSG_BOOL) render_int(&b, &sp, v ? 1 : 0, 32);
-            else render_int(&b, &sp, v, a->width);
+            if (a->kind == ZBC_MSG_BOOL) render_int(&b, &sp, v ? 1 : 0, 32, 1);
+            else render_int(&b, &sp, v, a->width, a->is_signed);
         } else if (sp.conv == 'n') {
             if (a->kind == ZBC_MSG_BOOL) {
                 render_text(&b, &sp, v ? "true" : "false");

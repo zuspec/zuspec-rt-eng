@@ -81,6 +81,9 @@ from conftest import MESSAGE_FN
 ENUM = {"kind": "enum", "width": 8, "signed": True, "items": [["NEG", -2], ["ONE", 1]]}
 I8 = {"kind": "int", "width": 8, "signed": True}
 BOOL = {"kind": "bool", "width": 1, "signed": False}
+U3 = {"kind": "int", "width": 3, "signed": False}
+U8 = {"kind": "int", "width": 8, "signed": False}
+U64 = {"kind": "int", "width": 64, "signed": False}
 STR = {"kind": "string", "width": 64, "signed": False}
 
 
@@ -113,6 +116,7 @@ def _fmt_model(fmt, args, vals, level=0, fn_id=BUILTIN_MESSAGE):
     ("%n %n %n %-6n|", [ENUM, ENUM, BOOL, BOOL], [-2, 1, 1, 0]),
     ("%s %.3s %8s %-8s| 100%%", [STR] * 4, [0, 1, 0, 1]),
     ("%d %x", [BOOL, {"kind": "int", "width": 64, "signed": True}], [1, -1]),
+    ("%d %d %+d %d", [U3, U32, U8, I8], [7, 0xFFFFFFFF, 200, -56]),
 ])
 def test_text_matches_the_python_vm(eng, fmt, args, vals):
     model = _fmt_model(fmt, args, vals)
@@ -123,6 +127,18 @@ def test_text_matches_the_python_vm(eng, fmt, args, vals):
     res = run_image(eng, model.to_bytes(), fields=[0], host=host)
     assert res.status == 0
     assert got == [(0, 0, lines[0])]
+
+
+def test_d_of_an_unsigned_value_prints_the_value(eng):
+    # 21.1.1 c): an unsigned value converts to a signed type wide enough to
+    # keep it (as SystemVerilog's %d), so bit[3] 7 prints 7, not -1. A signed
+    # value is unchanged.
+    model = _fmt_model("%d %d %+d %d %d", [U3, U32, U8, I8, U64],
+                       [7, 0xFFFFFFFF, 200, -56, -1])
+    host, _ = make_import_host()
+    got, _cb = _texts(host)
+    assert run_image(eng, model.to_bytes(), fields=[0], host=host).status == 0
+    assert got == [(0, 0, "7 4294967295 +200 -56 18446744073709551615")]
 
 
 def test_message_above_verbosity_is_not_delivered(eng):
