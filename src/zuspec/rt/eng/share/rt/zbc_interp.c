@@ -36,6 +36,18 @@ static uint64_t fork_seed(uint64_t parent_state, uint64_t index) {
     return lcg_next(parent_state ^ ((uint64_t)index * ZBC_FORK_MIX));
 }
 
+/* next_below(n) for a draw *raw*: floor(raw * n / 2^64), the high word of
+ * the 128-bit product, as determinism.py next_below (the draw's high bits;
+ * the low bits of this LCG have short periods). Portable: no __int128. */
+static uint64_t zbc_below(uint64_t raw, uint64_t n) {
+    uint64_t a_lo = raw & 0xFFFFFFFFu, a_hi = raw >> 32;
+    uint64_t b_lo = n & 0xFFFFFFFFu,   b_hi = n >> 32;
+    uint64_t lo_lo = a_lo * b_lo, hi_lo = a_hi * b_lo;
+    uint64_t lo_hi = a_lo * b_hi, hi_hi = a_hi * b_hi;
+    uint64_t mid = (lo_lo >> 32) + (hi_lo & 0xFFFFFFFFu) + (lo_hi & 0xFFFFFFFFu);
+    return hi_hi + (hi_lo >> 32) + (lo_hi >> 32) + (mid >> 32);
+}
+
 typedef struct interp_locals_s {
     const zbc_image_t *img;
     const zbc_coro    *coro;
@@ -3066,7 +3078,7 @@ resume:
                     uint64_t lo = (nval > 0 ? argv[0] : 0) & 0xFFFFFFFFu;
                     uint64_t hi = (nval > 1 ? argv[1] : 0) & 0xFFFFFFFFu;
                     if (lo > hi) { uint64_t t = lo; lo = hi; hi = t; }
-                    urv = lo + L->seed_state % (hi - lo + 1);
+                    urv = lo + zbc_below(L->seed_state, hi - lo + 1);
                 }
                 if ((in->flags & ZBC_F_HAS_RET) && ret_slot != 0xFFFFFFFFu)
                     L->regs[ret_slot] = urv;
@@ -3258,7 +3270,7 @@ resume:
 
             /* One draw against the eligible cumulative weights (next_below). */
             L->seed_state = lcg_next(L->seed_state);
-            uint64_t draw = L->seed_state % total;
+            uint64_t draw = zbc_below(L->seed_state, total);
             uint32_t chosen = 0;
             uint64_t acc = 0;
             for (uint32_t i = 0; i < nb; i++) {
