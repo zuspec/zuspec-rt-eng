@@ -885,11 +885,15 @@ static int take_notes(pssvm_call_t *h) {
             continue;
         }
         if (e->notes[i].kind == PSSVM_N_IRQ && e->irq_coro != 0xFFFFFFFFu) {
+            /* The handler's one parameter, if it has one, is the line (a
+             * zero-parameter handler never reads it); the frame copies it. */
+            uint64_t irq_args[ZBC_CALL_MAX_ARGS] = {0};
+            irq_args[0] = e->notes[i].id;
             zsp_timebase_thread_create(
                 h->tb, &zbc_interp_task, ZSP_THREAD_FLAGS_NONE,
                 &e->img, (int)e->irq_coro, (zbc_result_t *)0, (zbc_obj_t *)0,
                 (uint32_t)0, &h->spawn_budget, &h->host, h->seed,
-                (const uint64_t *)0, (uint32_t)0, &h->res, (uint32_t)0, ZBC_FRAME_ROOT);
+                (const uint64_t *)irq_args, (uint32_t)0, &h->res, (uint32_t)0, ZBC_FRAME_ROOT);
             continue;
         }
         h->state = CALL_ERROR;
