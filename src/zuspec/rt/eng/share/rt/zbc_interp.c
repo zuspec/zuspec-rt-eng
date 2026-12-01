@@ -871,6 +871,7 @@ static int act_in_force(const zbc_image_t *img, const zbc_act *a, const zbc_actr
         for (uint32_t k = 0; k < c->n_nodes; k++)
             if (ns[k] != cur && !r->committed[ns[k]]) return 0;   /* no lookahead */
     if (c->kind == 4) return 0;   /* INFER: this engine runs no inferred node (M9a3; M14) */
+    if (c->kind == 5) return 0;   /* FLOW: this engine makes no flow tie (pssc cut-points step 6) */
     if (c->kind == 0 || c->kind == 3) return act_node_live(img, a, r, c->owner);
     if (c->kind == 1) return act_scope_live(img, a, r, c->scope);
     const zbc_actsite *st = zbc_act_site(img, a, c->site);
