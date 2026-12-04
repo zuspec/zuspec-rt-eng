@@ -134,7 +134,7 @@ static int parse_spec(const char *fmt, int i, spec_t *sp) {
         sp->prec = 0;
         while (fmt[j] >= '0' && fmt[j] <= '9') sp->prec = sp->prec * 10 + (fmt[j++] - '0');
     }
-    if (!fmt[j] || !strchr("duxXobBnseEfgG%", fmt[j])) return -1;
+    if (!fmt[j] || !strchr("duxXobBnspeEfgG%", fmt[j])) return -1;
     sp->conv = fmt[j];
     if (sp->conv == '%' && (sp->n_flags || sp->width >= 0 || sp->prec >= 0)) return -1;
     return j + 1;
@@ -187,6 +187,12 @@ int zbc_format_message(const zbc_image_t *img, uint32_t msg_idx,
             } else {
                 return -1;
             }
+        } else if (sp.conv == 'p') {
+            /* a chandle in hexadecimal with a leading 0x (21.1.1) */
+            if (a->kind != ZBC_MSG_CHANDLE) return -1;
+            char hx[24];
+            int n = snprintf(hx, sizeof hx, "0x%llx", (unsigned long long)v);
+            pad(&b, &sp, hx, (uint32_t)n);
         } else {                                   /* 's' */
             if (a->kind != ZBC_MSG_STRING || v >= t->n_model_strings) return -1;
             render_text(&b, &sp, img->msgstrb + img->msgstr_off[v]);

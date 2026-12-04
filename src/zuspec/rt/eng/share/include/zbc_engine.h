@@ -42,6 +42,8 @@ int zbc_run(const void *data, size_t size,
 #define ZBC_HALT_INFER      0x10001
 /* ... whose activations number uid slots (actinit unknown == 2; M14). */
 #define ZBC_HALT_UID        0x10002
+/* ... with a traversal picking several buffer objects (pssc 4k2b2a; M14). */
+#define ZBC_HALT_PICKS      0x10003
 int  zbc_image_check(const zbc_image_t *img, const zbc_host_t *host, int *halted_op);
 void zbc_drain(zsp_timebase_t *tb, zbc_image_t *img, zbc_result_t *out);
 /* zbc_drain that stops (returning 1) when `y` holds a pending request, or a

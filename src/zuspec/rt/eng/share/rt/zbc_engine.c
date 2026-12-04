@@ -144,10 +144,16 @@ static uint32_t act_skip_infer_groups(const zbc_image_t *img, uint32_t i, uint32
  * (the C engine then fails that solve, saying inference is what it lacks,
  * pssvm_host.c err_infer), an unpaired stream always needs its partner, and
  * without it the run would end with the sender's output unconsumed and no
- * error. The C engine runs no inferred node until M14, so it refuses. */
+ * error. The C engine runs no inferred node until M14, so it refuses.
+ * Since scenario-shapes G4d such a partner is a shape's: the first word of
+ * the activation's shape section (zbc_act shape0, G7) counts them. */
 static int act_infers_streams(const zbc_image_t *img) {
     const zbc_acttab *t = img->acttab;
     if (!t) return 0;
+    for (uint32_t a = 0; a < t->n_acts; a++) {
+        uint32_t s0 = img->acts[a].shape0;
+        if (s0 && img->actlist[s0]) return 1;
+    }
     for (uint32_t i = 0; i < t->n_nodes; i++) {
         uint32_t s0 = img->actnodes[i].sinfer0, hidden = 0;
         if (!s0) continue;
@@ -166,6 +172,16 @@ static int act_numbers_uids(const zbc_image_t *img) {
     if (!t) return 0;
     for (uint32_t i = 0; i < t->n_init; i++)
         if (img->actinits[i].unknown == 2) return 1;
+    return 0;
+}
+
+/* A traversal with several buffer inputs to pick (pssc 4k2b2a): pyvm
+ * searches their objects together; act_pick takes only the first (M14). */
+static int act_picks_several(const zbc_image_t *img) {
+    const zbc_acttab *t = img->acttab;
+    if (!t) return 0;
+    for (uint32_t i = 0; i < t->n_nodes; i++)
+        if (img->actnodes[i].n_picks > 1) return 1;
     return 0;
 }
 
@@ -228,9 +244,9 @@ int zbc_image_check(const zbc_image_t *img, const zbc_host_t *host, int *halted_
             *halted_op = (int)op;
             return ZBC_ERR_BAD_PROFILE;
         }
-        /* file_read* / file_write_lines make or read heap values: refused as the heap. */
+        /* file_read* / file_write_lines / format make or read heap values: refused as the heap. */
         int heap_file = (op == ZBC_OP_IMPORT && img->code[i].arg0 >= ZBC_BUILTIN_FILE_READ
-                && img->code[i].arg0 <= ZBC_BUILTIN_FILE_WRITE_LINES)
+                && img->code[i].arg0 <= ZBC_BUILTIN_FORMAT)
                 /* ... and so does a cone solve that reads a list. */
                 || (op == ZBC_OP_SOLVE_NODE && act_reads_list(img));
         if (!op_known(op)
@@ -262,6 +278,10 @@ int zbc_image_check(const zbc_image_t *img, const zbc_host_t *host, int *halted_
     }
     if (act_numbers_uids(img)) {
         *halted_op = ZBC_HALT_UID;
+        return ZBC_ERR_UNSUPPORTED_OP;
+    }
+    if (act_picks_several(img)) {
+        *halted_op = ZBC_HALT_PICKS;
         return ZBC_ERR_UNSUPPORTED_OP;
     }
     return ZBC_OK;

@@ -54,10 +54,10 @@ ZBC_DVS extern int     dvs_solver_add_constraint(void *ctx, void *sp);
 ZBC_DVS extern int     dvs_solver_pin_var(void *ctx, uint32_t var_id, int64_t value);
 
 /* The oracle's solve (be-bc interp/solve_cache.py, SolveCache.solve), step for
- * step, so both draw the same values: a short clause-learning search first,
- * then -- if it found nothing -- the plain search from the same state under
- * the full budget. */
-#define ZBC_LCG_RESTARTS 5u
+ * step, so both draw the same values: a clause-learning search first, whose
+ * solution or proof of none is final; only if it gives up, the plain search
+ * from the same state under the full budget. */
+#define ZBC_LCG_RESTARTS 20u
 #define ZBC_MAX_RESTARTS 10000u
 
 /* Working memory for one solve. 1 MiB matches dv_solve.ctx._CTX_BUF_SIZE; freed
@@ -125,10 +125,10 @@ int zbc_solver_run_pinned(const void *problem_blob, uint64_t seed,
         lopts.max_restarts = ZBC_LCG_RESTARTS;
         int cp = dvs_solver_checkpoint(ctx);
         sr = dvs_solver_solve(ctx, &lopts);
-        if (sr != 0 && cp >= 0)
+        if (sr == 2 && cp >= 0)        /* SOLVE_TIMEOUT: it gave up */
             dvs_solver_restore(ctx, (uint32_t)cp);
     }
-    if (sr != 0)
+    if (sr == 2)
         sr = dvs_solver_solve(ctx, &opts);
     if (sr == 1) {          /* SOLVE_UNSAT */
         rc = ZBC_SOLVER_UNSAT;
@@ -208,10 +208,10 @@ int zbc_solver_cone(const void *base, const void *const *adds, uint32_t n_adds,
         lopts.max_restarts = ZBC_LCG_RESTARTS;
         int cp = dvs_solver_checkpoint(ctx);
         sr = dvs_solver_solve(ctx, &lopts);
-        if (sr != 0 && cp >= 0)
+        if (sr == 2 && cp >= 0)        /* SOLVE_TIMEOUT: it gave up */
             dvs_solver_restore(ctx, (uint32_t)cp);
     }
-    if (sr != 0)
+    if (sr == 2)
         sr = dvs_solver_solve(ctx, &opts);
     if (sr != 0) {
         rc = sr == 1 ? ZBC_SOLVER_UNSAT : ZBC_SOLVER_FAIL;
