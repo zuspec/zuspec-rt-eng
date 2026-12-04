@@ -142,6 +142,8 @@
 #define ZBC_BUILTIN_FILE_READ        (ZBC_BUILTIN_BASE + 19)
 #define ZBC_BUILTIN_FILE_READ_LINES  (ZBC_BUILTIN_BASE + 20)
 #define ZBC_BUILTIN_FILE_WRITE_LINES (ZBC_BUILTIN_BASE + 21)
+/* std_pkg format() (21.1.2): makes a heap string, refused the same way. */
+#define ZBC_BUILTIN_FORMAT           (ZBC_BUILTIN_BASE + 22)
 
 /* Instruction flags */
 #define ZBC_F_FROM_POOL  0x01

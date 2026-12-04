@@ -248,6 +248,11 @@ static int check_image(pssvm_t *e, char *err) {
                 "stream partner) is not supported by the C engine yet (M14)");
         return PSSVM_E_IMAGE;
     }
+    if (rc == ZBC_ERR_UNSUPPORTED_OP && halted == ZBC_HALT_PICKS) {
+        set_err(err, PSSVM_E_IMAGE, 0, "image not runnable: an action with several buffer "
+                "inputs to pick is not supported by the C engine yet (M14)");
+        return PSSVM_E_IMAGE;
+    }
     if (rc == ZBC_ERR_UNSUPPORTED_OP && halted == ZBC_HALT_UID) {
         set_err(err, PSSVM_E_IMAGE, 0, "image not runnable: action uid numbering is not "
                 "supported by the C engine yet (M14)");

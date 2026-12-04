@@ -103,21 +103,21 @@ def test_nested_par(eng):
 def JOINn(n):      return Instr(Op.JOIN, imm=n)
 
 
-def test_join_first_cancels_surplus(eng):
+def test_join_first_lets_the_surplus_run_on(eng):
     # FIRST(1) { (wait 1; f0=1) ; (wait 10; f1=2) } -- branch 0 wins at t=1;
-    # branch 1 is cancelled, so f1 stays 0 and its wait-10 never advances `now`.
+    # branch 1 runs on un-joined (LRM join_first), outliving main: f1 = 2 at t=10.
     oracle, native, fields = _run(eng, [
         ("main", [SP(1), SP(2), JOINn(1), RET()]),
         ("b0", [W(1), C(0, 1), STF(0, 0), RET()]),
         ("b1", [W(10), C(0, 2), STF(0, 1), RET()]),
     ], fields=[0, 0])
     assert native.status == 0
-    assert (native.now, fields) == (oracle[1], oracle[2]) == (1, [1, 0])
+    assert (native.now, fields) == (oracle[1], oracle[2]) == (10, [1, 2])
 
 
 def test_join_first_n_resumes_after_n_complete(eng):
     # FIRST(2) of waits {1,5,20}, then wait 100 -> resume at t=5, end at 105;
-    # the wait-20 surplus is cancelled.
+    # the wait-20 surplus runs on.
     oracle, native, _ = _run(eng, [
         ("main", [SP(1), SP(2), SP(3), JOINn(2), W(100), RET()]),
         ("w1", [W(1), RET()]),

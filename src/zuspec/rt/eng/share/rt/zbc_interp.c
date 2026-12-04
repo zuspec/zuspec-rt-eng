@@ -78,7 +78,7 @@ typedef struct interp_locals_s {
     struct interp_locals_s *parent_locals;  /* parent's frame (NULL if not a spawned child) */
     zsp_thread_t          *parent_thread;    /* parent's scheduler thread */
     int                    counted;          /* this child is awaited by the parent's active JOIN */
-    uint32_t               n_children;       /* children spawned since the last JOIN */
+    uint32_t               n_children;       /* live spawned children (a completed one leaves) */
     uint32_t               join_pending;     /* children still to complete before JOIN resumes */
     struct interp_locals_s *children[ZBC_MAX_CHILDREN];  /* spawned children awaiting a JOIN */
     uint64_t              *spawn_budget;     /* shared run-wide SPAWN budget (fork-bomb guard) */
@@ -1965,39 +1965,38 @@ static zsp_frame_t *halt(zsp_thread_t *thread, interp_locals_t *L,
         }
         L->result->retval = rv;
     }
-    /* Notify the parent only if a JOIN actually counted this child (PAR-ALL).
-     * A detached child (non-blocking INVOKE) or an un-joined SPAWN (NONE policy)
-     * has counted == 0, so it never touches the parent frame -- which may already
-     * have been freed if the parent completed first. */
-    if (L->counted && L->parent_locals != NULL) {
+    /* Count toward the parent's JOIN only if it counted this child (PAR-ALL).
+     * A detached child (non-blocking INVOKE) has no parent_locals; neither has
+     * an un-joined SPAWN whose parent completed first (cleared below). */
+    /* Children still running outlive this frame un-joined (lowered code
+     * joins them first, ACT-JOIN.7): they must not reach its locals. */
+    for (uint32_t i = 0; i < L->n_children; i++)
+        L->children[i]->parent_locals = NULL;
+    L->n_children = 0;
+    if (L->parent_locals != NULL) {
         interp_locals_t *P = L->parent_locals;
         L->parent_locals = NULL;              /* notify exactly once */
-        L->counted = 0;
-        if (P->join_pending > 0 && --P->join_pending == 0) {
-            /* A FIRST(n) join is satisfied: cancel the surplus children that are
-             * still counted (i.e. have not completed). Their WAITs are dropped
-             * from the timed heap without advancing time (rt-core cancel). */
-            for (uint32_t i = 0; i < P->n_children; i++) {
-                interp_locals_t *sib = P->children[i];
-                if (sib->counted) {
-                    sib->counted = 0;
-                    if (L->host && L->host->dbg)
-                        dbg_unlink_thread(L->host->dbg, sib->self_thread);
-                    /* pyvm exit_node(completed=False): a cancelled
-                     * traversal's claims are released (P4.10e1). */
-                    for (zsp_frame_t *f = sib->self_thread->leaf; f; f = f->prev) {
-                        if (f->func != &zbc_interp_task) continue;
-                        interp_locals_t *cl = zsp_frame_locals(f, interp_locals_t);
-                        if (cl->is_node && cl->ar && cl->act && cl->node < cl->act->n_nodes)
-                            act_release(cl->ar, cl->node);
-                        free(cl->key_cnt);
-                        cl->key_cnt = NULL;
-                    }
-                    zsp_timebase_cancel(thread->timebase, sib->self_thread);
-                }
+        /* Leave the parent's live list (as pyvm's Frame.children), so a later
+         * JOIN -- the containing sequential block's closing join -- counts
+         * only children still running. */
+        for (uint32_t i = 0; i < P->n_children; i++) {
+            if (P->children[i] == L) {
+                for (uint32_t j = i + 1; j < P->n_children; j++)
+                    P->children[j - 1] = P->children[j];
+                P->n_children--;
+                break;
             }
-            P->n_children = 0;
-            zsp_timebase_schedule(thread->timebase, L->parent_thread);
+        }
+        if (L->counted) {
+            L->counted = 0;
+            if (P->join_pending > 0 && --P->join_pending == 0) {
+                /* A FIRST(n) join is satisfied: the surplus children run on,
+                 * un-joined (LRM join_first: the next statement depends only
+                 * on the first n); the closing join waits for them. */
+                for (uint32_t i = 0; i < P->n_children; i++)
+                    P->children[i]->counted = 0;
+                zsp_timebase_schedule(thread->timebase, L->parent_thread);
+            }
         }
     }
     if (L->host && L->host->dbg) dbg_unlink(L->host->dbg, L);
@@ -2534,8 +2533,9 @@ resume:
         case ZBC_OP_AND: L->regs[a0] = L->regs[a1] & L->regs[a2]; L->pc++; break;
         case ZBC_OP_OR:  L->regs[a0] = L->regs[a1] | L->regs[a2]; L->pc++; break;
         case ZBC_OP_XOR: L->regs[a0] = L->regs[a1] ^ L->regs[a2]; L->pc++; break;
-        case ZBC_OP_SHL: L->regs[a0] = L->regs[a1] << (L->regs[a2] & 63); L->pc++; break;
-        case ZBC_OP_SHR: L->regs[a0] = L->regs[a1] >> (L->regs[a2] & 63); L->pc++; break;
+        /* A count of 64 or more vacates every bit (LRM 8.5.7). */
+        case ZBC_OP_SHL: L->regs[a0] = L->regs[a2] < 64 ? L->regs[a1] << L->regs[a2] : 0; L->pc++; break;
+        case ZBC_OP_SHR: L->regs[a0] = L->regs[a2] < 64 ? L->regs[a1] >> L->regs[a2] : 0; L->pc++; break;
         case ZBC_OP_NEG: L->regs[a0] = (uint64_t)(-(int64_t)L->regs[a1]); L->pc++; break;
         case ZBC_OP_NOT: L->regs[a0] = ~L->regs[a1]; L->pc++; break;
 
@@ -2717,7 +2717,7 @@ resume:
 
         case ZBC_OP_JOIN: {
             /* imm == 0 -> join ALL spawned children (PAR-ALL); imm == n -> resume
-             * after the first n complete (PAR-FIRST), cancelling the surplus. All
+             * after the first n complete (PAR-FIRST); the surplus runs on. All
              * spawned children are marked counted (cooperative scheduling means
              * none have run yet, so all are still live); `join_pending` is the
              * count that must complete before the parent resumes. */
@@ -2728,11 +2728,13 @@ resume:
                 L->children[i]->counted = 1;
             }
             L->join_pending = want;
-            /* Keep children[]/n_children so a satisfied FIRST(n) can cancel the
-             * surplus at the n-th completion (see halt). */
+            /* children[] holds only live children (a completed one leaves it,
+             * see halt); a satisfied FIRST(n) leaves the surplus there for the
+             * closing join. */
             L->pc++;
             if (L->join_pending == 0) {
-                L->n_children = 0;
+                for (uint32_t i = 0; i < nlive; i++)
+                    L->children[i]->counted = 0;
                 break;   /* nothing to wait for */
             }
             /* Suspend until the children re-schedule us (block so the run loop

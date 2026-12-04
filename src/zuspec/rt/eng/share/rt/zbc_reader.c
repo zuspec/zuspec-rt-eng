@@ -139,7 +139,8 @@ static int open_act(zbc_image_t *img, const zbc_section *sec) {
                 || !RANGE(r->node0, r->n_nodes, t->n_nodes) || !RANGE(r->scope0, r->n_scopes, t->n_scopes)
                 || !RANGE(r->site0, r->n_sites, t->n_sites) || !RANGE(r->cone0, r->n_cones, t->n_cones)
                 || !RANGE(r->pool0, r->n_pools, t->n_pools) || !RANGE(r->names0, r->n_names, nu)
-                || !RANGE(r->init0, r->n_init, t->n_init))
+                || !RANGE(r->init0, r->n_init, t->n_init)
+                || (r->shape0 && r->shape0 >= nu))
             return ZBC_ERR_BAD_SECTIONS;
         for (uint32_t i = 0; i < r->n_names; i++)
             if (img->actlist[r->names0 + i] >= ns) return ZBC_ERR_BAD_SECTIONS;
