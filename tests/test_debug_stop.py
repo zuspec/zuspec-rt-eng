@@ -1,6 +1,6 @@
 """P4.5a: the C engine stops at breakpoints, on pause and after a step, and
-resumes. A stop is a host yield: ``pssvm_run`` returns ``PSSVM_STOP`` and
-``pssvm_dbg_stop`` says where (be-bc debug.py ``Stub`` is the reference).
+resumes. A stop is a host yield: ``zbrt_run`` returns ``ZBRT_STOP`` and
+``zbrt_dbg_stop`` says where (be-bc debug.py ``Stub`` is the reference).
 The models are be-bc tests/unit/interp/test_debug_stub.py's."""
 import pytest
 
@@ -12,7 +12,7 @@ from zuspec.be.bc.lower import lower_scenario
 from zuspec.be.bc.model import CoroDescriptor, Instr, Op, ZbcModel, INSTR_F_BLOCKING, INSTR_F_HAS_RET
 from zuspec.rt.eng import host as nhost
 from test_engine_components import C
-from test_pssvm_host import _code_model
+from test_zbrt_host import _code_model
 
 
 def loop_model():

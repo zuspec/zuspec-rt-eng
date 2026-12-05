@@ -134,7 +134,8 @@ int zbc_format_message(const zbc_image_t *img, uint32_t msg_idx,
  * the request here (state PENDING, `thread` = the zsp_thread_t asking), blocks
  * its thread without advancing past the IMPORT, and the run stops. The host
  * answers by setting `value` and state DONE and scheduling `thread` again; it
- * re-runs the IMPORT, takes `value` and goes on. One request at a time.
+ * re-runs the IMPORT, takes `value` and goes on. One request at a time
+ * (A10b1: several with `post`; answers go through zbc_frame_answer).
  * P4.3c: with `wait_time` set, a run with no ready thread does not advance
  * time itself: it moves to the next timed batch, posts state WAIT with
  * `delay` (ticks), and stops; the host clears the state once it has waited.
@@ -149,7 +150,7 @@ enum { ZBC_YIELD_NONE = 0, ZBC_YIELD_PENDING = 1, ZBC_YIELD_DONE = 2, ZBC_YIELD_
 /* ZBC_YIELD_BOUND: a CALL of a host-bound function (zbc_host_t.bound);
  * fn_id is the callee coroutine, args its staged arguments. */
 enum { ZBC_YIELD_ACCESS = 1, ZBC_YIELD_IMPORT = 2, ZBC_YIELD_BOUND = 3 };
-typedef struct {
+typedef struct zbc_yield_s {
     int       state;      /* ZBC_YIELD_* */
     int       kind;       /* ZBC_YIELD_ACCESS / ZBC_YIELD_IMPORT / ZBC_YIELD_BOUND */
     uint32_t  fn_id;
@@ -195,7 +196,27 @@ typedef struct {
     /* F6.11f: when error()/fatal() stopped the run, its text as pyvm's
      * VMError has it ("error: <text>", "fatal (status N): <text>"); else "". */
     char      err_text[256];
+    /* A6a2: a non-blocking import whose API has a linked handler is called
+     * here and now, with no request: sync(sync_ctx, y) on the filled-in
+     * yield returns 1 answered (value / values set), 0 no handler (post the
+     * request), -1 failed (err_text says why; the import halts). */
+    int     (*sync)(void *sync_ctx, struct zbc_yield_s *y);
+    void     *sync_ctx;
+    /* A10b1: several requests open at once. With `post` set, a run that
+     * posts a request calls post(post_ctx, y): 1 the host has recorded it
+     * (frame, thread, its fields) and the yield is free again (state NONE),
+     * so the other ready threads run and may post theirs; 0 the run stops
+     * on it as without `post`. `n_out` is how many recorded requests are
+     * unanswered: with none ready and n_out > 0 the run stops (no time
+     * moves, no deadlock) for the host to answer. The host answers with
+     * zbc_frame_answer and readies the frame's thread. */
+    int     (*post)(void *post_ctx, struct zbc_yield_s *y);
+    void     *post_ctx;
+    uint32_t  n_out;
 } zbc_yield_t;
+
+void zbc_frame_answer(const void *frame, uint64_t value, const uint64_t *values, uint32_t n);
+const char *zbc_frame_stim(const void *frame);
 
 /* Debugging (P4.5a; be-bc debug.py `Stub` is the reference). With
  * zbc_host_t.dbg set, every instruction boundary is checked: a pause, a
@@ -297,6 +318,37 @@ uint32_t zbc_dbg_frames(const zbc_dbg_t *d, uint32_t thread_id, zbc_dbg_frame_t 
 /* Frame `frame_id`; 0 if it is not live. */
 int      zbc_dbg_frame(const zbc_dbg_t *d, uint32_t frame_id, zbc_dbg_frame_t *out);
 
+/* Stimulus ids (A10c1; pyvm vm.py `_stim_id`, `_live`): how many runs of
+ * each key (`[prefix.]short`) were named, and the action runs in flight,
+ * oldest first (with the run's host and frame). One per engine, kept across
+ * its calls; zbc_stims_clear frees it. */
+#define ZBC_STIM_MAX 160
+typedef struct zbc_stims_s {
+    struct zbc_stim_cnt_s { char key[ZBC_STIM_MAX]; uint32_t k; } *cnt;
+    uint32_t     n_cnt, cap_cnt;
+    struct zbc_stim_live_s { char stim[ZBC_STIM_MAX], type[ZBC_STIM_MAX];
+                             const void *host, *frame; } *live;
+    uint32_t     n_live, cap_live;
+    /* A11b2 (pyvm Activation addr_live / addr_history): who claimed which
+     * region, kept after the action ends; live ones in claim order, then
+     * released ones in release order (at most ZBC_OWN_KEEP released). */
+    struct zbc_stim_own_s { char stim[ZBC_STIM_MAX], type[ZBC_STIM_MAX],
+                            space[ZBC_STIM_MAX];
+                            uint64_t addr, size, id; uint8_t live; } *own;
+    uint32_t     n_own, cap_own;
+    uint64_t     own_seq;
+} zbc_stims_t;
+#define ZBC_OWN_KEEP 256
+/* The claims whose region overlaps [addr, addr+size): live ones newest
+ * first, then released ones newest first (pyvm vm.py `owners`); up to `cap`
+ * into `out`; returns how many there are. */
+uint32_t zbc_stims_owners(const zbc_stims_t *s, uint64_t addr, uint64_t size,
+                          const struct zbc_stim_own_s **out, uint32_t cap);
+void zbc_stims_clear(zbc_stims_t *s);
+/* Drop the in-flight runs of a run whose frames go without ending (its
+ * zbc_host_t; a cancelled or freed call). */
+void zbc_stims_drop(zbc_stims_t *s, const void *host);
+
 /* Run-wide host environment threaded to every coroutine (like the SPAWN budget).
  * All members are optional (NULL). With no mem_access and no yield, an image
  * that uses platform memory is refused before it runs. */
@@ -326,12 +378,12 @@ typedef struct {
      * 0: the root. */
     uint32_t              cbase;
     /* Each frame's step budget: 0 is ZBC_STEP_LIMIT, ZBC_STEP_UNLIMITED
-     * none (pssvm_load's `step_limit=N`). */
+     * none (zbrt_load's `step_limit=N`). */
     uint64_t              step_limit;
     /* 0 (the default): keyed child seeds (F3.9; when the image has SEEDKEY,
      * else by position): a child forks from its parent's creation seed by
      * (its seed key, how many siblings with that key came before), not by
-     * its position. 1: by position (pssvm_load's `seed_mode=stream`). */
+     * its position. 1: by position (zbrt_load's `seed_mode=stream`). */
     uint32_t              seed_stream;
     /* An exported action's arguments (F2.3b): in the run's root frame (its
      * activation's node 0 and its plain SOLVEs), field pin_slot[i] is fixed
@@ -339,6 +391,8 @@ typedef struct {
     const uint32_t       *pin_slot;
     const int64_t        *pin_val;
     uint32_t              n_pins;
+    /* A10c1: the engine's stimulus ids; NULL: frames are not named. */
+    zbc_stims_t          *stims;
 } zbc_host_t;
 
 /*
@@ -368,7 +422,7 @@ zsp_frame_t *zbc_interp_task(zsp_timebase_t *tb, zsp_thread_t *thread,
 
 /* Close every file PSS code opened (file_open, F6.11c). The table is the
  * process's: a run's handles stay open for later calls of the same engine
- * until this is called (end of zbc_run, pssvm_free). */
+ * until this is called (end of zbc_run, zbrt_free). */
 void zbc_files_close_all(void);
 
 #ifdef __cplusplus

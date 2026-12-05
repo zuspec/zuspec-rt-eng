@@ -114,7 +114,7 @@ def test_no_tree_yet_builds_at_first_call(libpath):
         eng.free()
 
 
-# P4.9e1: the same reloads done by the C engine alone (``pssvm_reload``).
+# P4.9e1: the same reloads done by the C engine alone (``zbrt_reload``).
 
 def test_c_reload_keeps_state_in_place(n):
     eng, _ = n

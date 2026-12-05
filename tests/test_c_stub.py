@@ -1,4 +1,4 @@
-"""The debug stub in C (pssvm_stub.c, ``host.CStub``) passes the scripted
+"""The debug stub in C (zbrt_stub.c, ``host.CStub``) passes the scripted
 cases test_native_stub.py plays on NativeStub, with the C stub's own
 differences: read_comp is ``no_comp`` (the image names no components)."""
 import json
@@ -117,10 +117,10 @@ def test_c_stub_bad_json_and_seq_echo():
     eng = nhost.Engine(nhost.bind(_LIB[0]), cases.loop_model().to_bytes())
     st = eng.stub()
     try:
-        rep = json.loads(eng.lib.pssvm_stub_request(st._h, b'{"seq": "a\\"b", "cmd": 1}'))
+        rep = json.loads(eng.lib.zbrt_stub_request(st._h, b'{"seq": "a\\"b", "cmd": 1}'))
         assert rep == {"seq": 'a"b', "ok": False,
                        "error": {"code": "bad_request", "message": "a request needs a cmd"}}
-        rep = json.loads(eng.lib.pssvm_stub_request(st._h, b'{"seq": 3, "cmd"'))
+        rep = json.loads(eng.lib.zbrt_stub_request(st._h, b'{"seq": 3, "cmd"'))
         assert rep["seq"] is None and rep["error"]["code"] == "bad_request"
         assert st.state == "detached"
     finally:

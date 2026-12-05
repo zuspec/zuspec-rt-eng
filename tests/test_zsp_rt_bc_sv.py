@@ -64,12 +64,16 @@ def test_both_variants_expose_the_same_methods():
 
 
 def test_c_variant_refuses_the_step_6_surface():
-    """The C engine is on hold: handles, links, step/pending and self-wait
-    are the base's refusals, not missing symbols."""
+    """The C engine is catching up: what it lacks is the base's refusal,
+    not a missing symbol. Object handles it serves (A3b), the progress count
+    and self-wait (A5c), the link check (A6b), the fatal (A7b), and step,
+    pending and next_time (A8b)."""
     c = _methods(C_PKG)
     for name in ("new_obj", "sub", "call_obj", "release_obj", "field",
-                 "api_id", "missing_links", "step", "pending", "next_time",
-                 "call_inside", "progress", "fatal", "string_ret"):
+                 "call_inside", "progress", "missing_links", "fatal",
+                 "step", "pending", "next_time"):
+        assert name in c, name
+    for name in ("string_ret",):
         assert name not in c, name
 
 

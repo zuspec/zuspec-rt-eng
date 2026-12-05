@@ -28,7 +28,7 @@ int zbc_run(const void *data, size_t size,
             zbc_host_t *host, zbc_result_t *out);
 
 /*
- * Pieces of zbc_run that the host ABI (pssvm_host.c) reuses.
+ * Pieces of zbc_run that the host ABI (zbrt_host.c) reuses.
  * zbc_image_check refuses an image the engine cannot run with `host` (no
  * COMP for a component tree, solve scopes, platform memory without
  * mem_access, address claims): ZBC_OK, or the error with *halted_op set for an opcode.

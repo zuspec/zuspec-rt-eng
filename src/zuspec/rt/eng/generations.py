@@ -10,7 +10,7 @@ the models; the engine builds generation N+1's tree and takes N's state::
 N+1's construction is bus-isolated as the C engine's always is: an access or
 import there refuses the reload (reason ``bus``). Quiescing is the host's: call
 this with no call of N live (the result is applied at once). A reload that C
-does alone, with no Python host (``pssvm_reload`` in host-abi.md), is P4.9's.
+does alone, with no Python host (``zbrt_reload`` in host-abi.md), is P4.9's.
 """
 from __future__ import annotations
 

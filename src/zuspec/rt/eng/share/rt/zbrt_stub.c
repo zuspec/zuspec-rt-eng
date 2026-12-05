@@ -1,15 +1,15 @@
 /*
- * pssvm_stub.c -- the debug stub (be-bc docs/spec/debug-stub.md) over the C
- * engine's stops (pssvm_dbg_*), in C: the requests of zuspec.rt.eng.debug's
- * NativeStub, as one-line JSON texts, with no transport (pssvm.h).
+ * zbrt_stub.c -- the debug stub (be-bc docs/spec/debug-stub.md) over the C
+ * engine's stops (zbrt_dbg_*), in C: the requests of zuspec.rt.eng.debug's
+ * NativeStub, as one-line JSON texts, with no transport (zbrt.h).
  *
  * Differences from NativeStub: no image sha256; read_comp: no_comp (the
  * image names no component paths or fields); backdoor_read needs a host
- * back door (pssvm_stub_set_backdoor). As NativeStub: engine "c", no
+ * back door (zbrt_stub_set_backdoor). As NativeStub: engine "c", no
  * exec_snippet, set_stop_on knows "error", read_frame's `this` is null and
  * step steps the stopped thread only.
  */
-#include "pssvm.h"
+#include "zbrt.h"
 #include <errno.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -18,7 +18,7 @@
 #include <string.h>
 #include <time.h>
 
-#include "pssvm_json.h"
+#include "zbrt_json.h"
 
 /* ---- the stub -------------------------------------------------------- */
 
@@ -32,8 +32,8 @@ static const char *const TSTATES[] = {"running", "ready", "waiting"};
 
 typedef struct ev { char *s; struct ev *next; } ev_t;
 
-struct pssvm_stub_s {
-    pssvm_t           *e;
+struct zbrt_stub_s {
+    zbrt_t           *e;
     const zbc_image_t *img;
     pthread_mutex_t    req_mu;     /* serializes requests (and `reply`) */
     pthread_mutex_t    mu;         /* the state below */
@@ -44,12 +44,12 @@ struct pssvm_stub_s {
     unsigned           resumed;
     int                resume_kind;
     int                stop_on;
-    pssvm_call_t      *h;          /* the stopped call, or NULL */
-    pssvm_stop_t       where;
+    zbrt_call_t      *h;          /* the stopped call, or NULL */
+    zbrt_stop_t       where;
     int64_t            root_thread;
     ev_t              *ev_head, *ev_tail;
     char              *reply, *ev_out;
-    pssvm_peek_f       peek;
+    zbrt_peek_f       peek;
     void              *peek_ctx;
 };
 
@@ -64,7 +64,7 @@ static void deadline(struct timespec *ts, int ms) {
     if (ts->tv_nsec >= 1000000000L) { ts->tv_sec++; ts->tv_nsec -= 1000000000L; }
 }
 
-static void emit(pssvm_stub_t *s, sbuf *msg) {     /* mu held; takes msg */
+static void emit(zbrt_stub_t *s, sbuf *msg) {     /* mu held; takes msg */
     ev_t *e = calloc(1, sizeof(*e));
     e->s = msg->b ? msg->b : strdup("{}");
     if (s->ev_tail) s->ev_tail->next = e; else s->ev_head = e;
@@ -72,21 +72,21 @@ static void emit(pssvm_stub_t *s, sbuf *msg) {     /* mu held; takes msg */
     pthread_cond_broadcast(&s->ev_cv);
 }
 
-static void resume(pssvm_stub_t *s, int kind) {
+static void resume(zbrt_stub_t *s, int kind) {
     s->state = S_RUNNING;
     s->resume_kind = kind;
     s->resumed++;
     pthread_cond_broadcast(&s->cv);
 }
 
-static const char *coro_name(pssvm_stub_t *s, uint32_t coro) {
+static const char *coro_name(zbrt_stub_t *s, uint32_t coro) {
     if (coro >= s->img->coro_count) return "";
     const char *n = zbc_image_str(s->img, s->img->coros[coro].name);
     return n ? n : "";
 }
 
 /* the statement containing coroutine pc `pc`: the last start at or before */
-static uint32_t src_ref_at(pssvm_stub_t *s, uint32_t coro, uint32_t pc) {
+static uint32_t src_ref_at(zbrt_stub_t *s, uint32_t coro, uint32_t pc) {
     const zbc_image_t *img = s->img;
     if (coro >= img->coro_count) return 0;
     uint32_t lo = img->coros[coro].code_start, g = lo + pc, sr = 0, best = 0;
@@ -99,23 +99,23 @@ static uint32_t src_ref_at(pssvm_stub_t *s, uint32_t coro, uint32_t pc) {
     return sr;
 }
 
-static int need_stopped(pssvm_stub_t *s, rq_t *r) {
+static int need_stopped(zbrt_stub_t *s, rq_t *r) {
     if (s->h == NULL) FAIL("not_stopped", "needs a stopped run");
     return 0;
 }
 
 /* the frames of thread `tid` (count; 0: none) into *out (malloc'd) */
-static uint32_t frames_of(pssvm_stub_t *s, int64_t tid, pssvm_frame_t **out) {
+static uint32_t frames_of(zbrt_stub_t *s, int64_t tid, zbrt_frame_t **out) {
     *out = NULL;
     if (tid < 0 || tid > 0xFFFFFFFFLL) return 0;
-    uint32_t n = pssvm_dbg_frames(s->h, (uint32_t)tid, NULL, 0);
+    uint32_t n = zbrt_dbg_frames(s->h, (uint32_t)tid, NULL, 0);
     if (n == 0) return 0;
-    *out = calloc(n, sizeof(pssvm_frame_t));
-    uint32_t m = pssvm_dbg_frames(s->h, (uint32_t)tid, *out, n);
+    *out = calloc(n, sizeof(zbrt_frame_t));
+    uint32_t m = zbrt_dbg_frames(s->h, (uint32_t)tid, *out, n);
     return m < n ? m : n;
 }
 
-static int thread_by_id(pssvm_stub_t *s, rq_t *r, jv *tid, pssvm_frame_t **f, uint32_t *n) {
+static int thread_by_id(zbrt_stub_t *s, rq_t *r, jv *tid, zbrt_frame_t **f, uint32_t *n) {
     if (!jisint(tid)) FAIL("bad_request", "needs an int thread");
     if (need_stopped(s, r)) return -1;
     *n = frames_of(s, tid->i, f);
@@ -123,7 +123,7 @@ static int thread_by_id(pssvm_stub_t *s, rq_t *r, jv *tid, pssvm_frame_t **f, ui
     return 0;
 }
 
-static int cmd_attach(pssvm_stub_t *s, rq_t *r, jv *a) {
+static int cmd_attach(zbrt_stub_t *s, rq_t *r, jv *a) {
     if (s->state != S_DETACHED) FAIL("bad_request", "already attached");
     jv *ver = jget(a, "version"), *entry = jget(a, "entry");
     if (ver && !(jisint(ver) && ver->i == 1)) FAIL("bad_request", "protocol version 1 only");
@@ -131,63 +131,63 @@ static int cmd_attach(pssvm_stub_t *s, rq_t *r, jv *a) {
                                    || (entry->t == J_INT && entry->i == 0));
     s->state = hosted ? S_RUNNING : S_STARTING;
     s->observed = 1;
-    pssvm_dbg_enable(s->e, 1);
-    pssvm_dbg_set_stop_on(s->e, s->stop_on);
-    if (!hosted) pssvm_dbg_pause(s->e);
-    pthread_cond_broadcast(&s->cv);       /* pssvm_stub_wait_attached */
+    zbrt_dbg_enable(s->e, 1);
+    zbrt_dbg_set_stop_on(s->e, s->stop_on);
+    if (!hosted) zbrt_dbg_pause(s->e);
+    pthread_cond_broadcast(&s->cv);       /* zbrt_stub_wait_attached */
     sb_f(&r->body, "{\"version\":1,\"engine\":\"c\",\"capabilities\":[\"access_watch\","
          "\"backdoor_read\"],\"image\":{\"coros\":%u}}", s->img->coro_count);
     return 0;
 }
 
-static int cmd_detach(pssvm_stub_t *s, rq_t *r, jv *a) {
+static int cmd_detach(zbrt_stub_t *s, rq_t *r, jv *a) {
     (void)r; (void)a;
-    pssvm_dbg_set_breaks(s->e, NULL, 0, NULL);
-    pssvm_dbg_set_watches(s->e, NULL, 0);
-    pssvm_dbg_set_stop_on(s->e, 0);
-    pssvm_dbg_enable(s->e, 0);
+    zbrt_dbg_set_breaks(s->e, NULL, 0, NULL);
+    zbrt_dbg_set_watches(s->e, NULL, 0);
+    zbrt_dbg_set_stop_on(s->e, 0);
+    zbrt_dbg_enable(s->e, 0);
     s->stop_on = 0;
     s->observed = 0;
-    if (s->state == S_STOPPED) resume(s, PSSVM_RESUME);
+    if (s->state == S_STOPPED) resume(s, ZBRT_RESUME);
     if (s->state != S_EXITED) s->state = S_DETACHED;
     sb_f(&r->body, "{}");
     return 0;
 }
 
-static int cmd_terminate(pssvm_stub_t *s, rq_t *r, jv *a) {
+static int cmd_terminate(zbrt_stub_t *s, rq_t *r, jv *a) {
     (void)a;
     sb_f(&r->body, "{}");
     if (s->state == S_EXITED) return 0;
     s->terminate = 1;
-    if (s->state == S_STOPPED) resume(s, PSSVM_RESUME);
-    else pssvm_dbg_pause(s->e);       /* the next instruction stops, and ends */
+    if (s->state == S_STOPPED) resume(s, ZBRT_RESUME);
+    else zbrt_dbg_pause(s->e);       /* the next instruction stops, and ends */
     pthread_cond_broadcast(&s->cv);
     return 0;
 }
 
-static int cmd_continue(pssvm_stub_t *s, rq_t *r, jv *a) {
+static int cmd_continue(zbrt_stub_t *s, rq_t *r, jv *a) {
     (void)a;
-    resume(s, PSSVM_RESUME);
+    resume(s, ZBRT_RESUME);
     sb_f(&r->body, "{}");
     return 0;
 }
 
-static int cmd_stop(pssvm_stub_t *s, rq_t *r, jv *a) {
+static int cmd_stop(zbrt_stub_t *s, rq_t *r, jv *a) {
     (void)a;
     if (s->state != S_RUNNING) FAIL("not_running", "the run is already stopped");
-    pssvm_dbg_pause(s->e);
+    zbrt_dbg_pause(s->e);
     sb_f(&r->body, "{}");
     return 0;
 }
 
-static int cmd_step(pssvm_stub_t *s, rq_t *r, jv *a) {
+static int cmd_step(zbrt_stub_t *s, rq_t *r, jv *a) {
     jv *k = jget(a, "kind"), *tid = jget(a, "thread");
     const char *kind = k == NULL ? "stmt" : (k->t == J_STR ? k->s : "?");
-    int kv = !strcmp(kind, "stmt") ? PSSVM_STEP_STMT : !strcmp(kind, "into") ? PSSVM_STEP_INTO
-           : !strcmp(kind, "out") ? PSSVM_STEP_OUT : -1;
+    int kv = !strcmp(kind, "stmt") ? ZBRT_STEP_STMT : !strcmp(kind, "into") ? ZBRT_STEP_INTO
+           : !strcmp(kind, "out") ? ZBRT_STEP_OUT : -1;
     if (kv < 0) FAIL("bad_request", "unknown step kind '%s'", kind);
     if (!jisint(tid)) FAIL("bad_request", "step needs a thread");
-    pssvm_frame_t *f;
+    zbrt_frame_t *f;
     uint32_t n;
     if (thread_by_id(s, r, tid, &f, &n)) return -1;
     free(f);
@@ -198,20 +198,20 @@ static int cmd_step(pssvm_stub_t *s, rq_t *r, jv *a) {
     return 0;
 }
 
-static int cmd_threads(pssvm_stub_t *s, rq_t *r, jv *a) {
+static int cmd_threads(zbrt_stub_t *s, rq_t *r, jv *a) {
     (void)a;
     if (need_stopped(s, r)) return -1;
-    uint32_t n = pssvm_dbg_threads(s->h, NULL, 0);
+    uint32_t n = zbrt_dbg_threads(s->h, NULL, 0);
     uint32_t *ids = calloc(n ? n : 1, sizeof(uint32_t));
-    uint32_t m = pssvm_dbg_threads(s->h, ids, n);
+    uint32_t m = zbrt_dbg_threads(s->h, ids, n);
     if (m < n) n = m;
     sb_f(&r->body, "{\"threads\":[");
     int first = 1;
     for (uint32_t j = 0; j < n; j++) {
-        pssvm_frame_t *f;
+        zbrt_frame_t *f;
         uint32_t nf = frames_of(s, ids[j], &f);
         if (nf) {
-            pssvm_frame_t *b = &f[nf - 1];
+            zbrt_frame_t *b = &f[nf - 1];
             sb_f(&r->body, "%s{\"id\":%u,\"coro\":%u,\"state\":", first ? "" : ",", ids[j], b->coro);
             sb_str(&r->body, b->state < 3 ? TSTATES[b->state] : "?");
             sb_f(&r->body, ",\"name\":");
@@ -226,8 +226,8 @@ static int cmd_threads(pssvm_stub_t *s, rq_t *r, jv *a) {
     return 0;
 }
 
-static int cmd_frames(pssvm_stub_t *s, rq_t *r, jv *a) {
-    pssvm_frame_t *f;
+static int cmd_frames(zbrt_stub_t *s, rq_t *r, jv *a) {
+    zbrt_frame_t *f;
     uint32_t n;
     if (thread_by_id(s, r, jget(a, "thread"), &f, &n)) return -1;
     sb_f(&r->body, "{\"frames\":[");
@@ -242,13 +242,13 @@ static int cmd_frames(pssvm_stub_t *s, rq_t *r, jv *a) {
     return 0;
 }
 
-static int cmd_read_frame(pssvm_stub_t *s, rq_t *r, jv *a) {
+static int cmd_read_frame(zbrt_stub_t *s, rq_t *r, jv *a) {
     jv *fid = jget(a, "frame");
     if (!jisint(fid)) FAIL("bad_request", "needs an int frame");
     if (need_stopped(s, r)) return -1;
-    pssvm_frame_t f;
+    zbrt_frame_t f;
     if (fid->i < 0 || fid->i > 0xFFFFFFFFLL
-            || pssvm_dbg_frame(s->h, (uint32_t)fid->i, &f) != PSSVM_OK)
+            || zbrt_dbg_frame(s->h, (uint32_t)fid->i, &f) != ZBRT_OK)
         FAIL("no_frame", "no live frame %lld", (long long)fid->i);
     const zbc_image_t *img = s->img;
     uint32_t g = (f.coro < img->coro_count ? img->coros[f.coro].code_start : 0) + f.pc;
@@ -287,12 +287,12 @@ static int cmd_read_frame(pssvm_stub_t *s, rq_t *r, jv *a) {
     return 0;
 }
 
-static int cmd_read_comp(pssvm_stub_t *s, rq_t *r, jv *a) {
+static int cmd_read_comp(zbrt_stub_t *s, rq_t *r, jv *a) {
     (void)s; (void)a;
     FAIL("no_comp", "the image names no component tree");
 }
 
-static int cmd_backdoor_read(pssvm_stub_t *s, rq_t *r, jv *a) {
+static int cmd_backdoor_read(zbrt_stub_t *s, rq_t *r, jv *a) {
     jv *addr = jget(a, "addr"), *w = jget(a, "width");
     if (!jisint(addr) || !jisint(w) || !(w->i == 8 || w->i == 16 || w->i == 32 || w->i == 64))
         FAIL("bad_request", "backdoor_read needs int addr, width 8|16|32|64");
@@ -304,29 +304,29 @@ static int cmd_backdoor_read(pssvm_stub_t *s, rq_t *r, jv *a) {
     return 0;
 }
 
-static int cmd_exec_snippet(pssvm_stub_t *s, rq_t *r, jv *a) {
+static int cmd_exec_snippet(zbrt_stub_t *s, rq_t *r, jv *a) {
     (void)s; (void)a;
     FAIL("unsupported", "the C engine runs no snippets");
 }
 
-static int cmd_set_access_watch(pssvm_stub_t *s, rq_t *r, jv *a) {
+static int cmd_set_access_watch(zbrt_stub_t *s, rq_t *r, jv *a) {
     jv *ws = jget(a, "watches");
     if (ws == NULL || ws->t != J_ARR) FAIL("bad_request", "set_access_watch needs watches");
     for (int j = 0; j < ws->n; j++)
         if (ws->v[j].t != J_OBJ || !jisint(jget(&ws->v[j], "id")))
             FAIL("bad_request", "a watch needs an int id");
-    pssvm_watch_t *good = calloc((size_t)ws->n + 1, sizeof(pssvm_watch_t));
+    zbrt_watch_t *good = calloc((size_t)ws->n + 1, sizeof(zbrt_watch_t));
     uint32_t ng = 0;
     sb_f(&r->body, "{\"watches\":[");
     for (int j = 0; j < ws->n; j++) {
         jv *w = &ws->v[j], *id = jget(w, "id"), *ad = jget(w, "addr"), *sz = jget(w, "size");
         jv *rw = jget(w, "rw"), *val = jget(w, "value"), *mask = jget(w, "mask");
         const char *rws = rw == NULL ? "rw" : (rw->t == J_STR ? rw->s : "");
-        uint32_t rwv = !strcmp(rws, "r") ? PSSVM_WATCH_R : !strcmp(rws, "w") ? PSSVM_WATCH_W
-                     : !strcmp(rws, "rw") ? PSSVM_WATCH_RW : 0;
+        uint32_t rwv = !strcmp(rws, "r") ? ZBRT_WATCH_R : !strcmp(rws, "w") ? ZBRT_WATCH_W
+                     : !strcmp(rws, "rw") ? ZBRT_WATCH_RW : 0;
         int ok = jisint(ad) && jisint(sz) && sz->i > 0 && rwv && ng < ZBC_DBG_MAX_WATCHES;
         if (ok) {
-            pssvm_watch_t *g = &good[ng++];
+            zbrt_watch_t *g = &good[ng++];
             g->id = (uint32_t)id->i; g->rw = rwv;
             g->addr = (uint64_t)ad->i; g->size = (uint64_t)sz->i;
             g->has_value = jisint(val);
@@ -337,27 +337,27 @@ static int cmd_set_access_watch(pssvm_stub_t *s, rq_t *r, jv *a) {
              ok ? "true" : "false");
     }
     sb_f(&r->body, "]}");
-    int rc = pssvm_dbg_set_watches(s->e, good, ng);
+    int rc = zbrt_dbg_set_watches(s->e, good, ng);
     free(good);
-    if (rc != PSSVM_OK) FAIL("bad_request", "the engine refused the watches");
+    if (rc != ZBRT_OK) FAIL("bad_request", "the engine refused the watches");
     return 0;
 }
 
-static int cmd_set_stop_on(pssvm_stub_t *s, rq_t *r, jv *a) {
+static int cmd_set_stop_on(zbrt_stub_t *s, rq_t *r, jv *a) {
     jv *ks = jget(a, "kinds");
     if (ks == NULL || ks->t != J_ARR) FAIL("bad_request", "set_stop_on needs kinds [str]");
     int on = 0;
     for (int j = 0; j < ks->n; j++) {
         if (ks->v[j].t != J_STR) FAIL("bad_request", "set_stop_on needs kinds [str]");
-        if (!strcmp(ks->v[j].s, "error")) on = PSSVM_STOP_ON_ERROR;
+        if (!strcmp(ks->v[j].s, "error")) on = ZBRT_STOP_ON_ERROR;
     }
     s->stop_on = on;
-    pssvm_dbg_set_stop_on(s->e, (uint32_t)on);
+    zbrt_dbg_set_stop_on(s->e, (uint32_t)on);
     sb_f(&r->body, on ? "{\"kinds\":[\"error\"]}" : "{\"kinds\":[]}");
     return 0;
 }
 
-static int cmd_set_pc_breaks(pssvm_stub_t *s, rq_t *r, jv *a) {
+static int cmd_set_pc_breaks(zbrt_stub_t *s, rq_t *r, jv *a) {
     jv *bs = jget(a, "breaks");
     if (bs == NULL || bs->t != J_ARR) FAIL("bad_request", "set_pc_breaks needs breaks");
     for (int j = 0; j < bs->n; j++) {
@@ -385,12 +385,12 @@ static int cmd_set_pc_breaks(pssvm_stub_t *s, rq_t *r, jv *a) {
         }
     }
     sb_f(&r->body, "]}");
-    pssvm_dbg_set_breaks(s->e, tab, nt, NULL);
+    zbrt_dbg_set_breaks(s->e, tab, nt, NULL);
     free(tab);
     return 0;
 }
 
-typedef int (*cmd_f)(pssvm_stub_t *, rq_t *, jv *);
+typedef int (*cmd_f)(zbrt_stub_t *, rq_t *, jv *);
 static const struct { const char *name; cmd_f fn; int while_running; } CMDS[] = {
     {"attach", cmd_attach, 0},           {"detach", cmd_detach, 1},
     {"terminate", cmd_terminate, 1},     {"continue", cmd_continue, 0},
@@ -402,7 +402,7 @@ static const struct { const char *name; cmd_f fn; int while_running; } CMDS[] = 
     {"set_pc_breaks", cmd_set_pc_breaks, 1},
 };
 
-static int dispatch(pssvm_stub_t *s, rq_t *r, jv *msg, int *is_attach) {
+static int dispatch(zbrt_stub_t *s, rq_t *r, jv *msg, int *is_attach) {
     jv *cmd = jget(msg, "cmd");
     if (msg->t != J_OBJ || cmd == NULL || cmd->t != J_STR) FAIL("bad_request", "a request needs a cmd");
     jv empty = {0}, *a = jget(msg, "args");
@@ -427,7 +427,7 @@ static int dispatch(pssvm_stub_t *s, rq_t *r, jv *msg, int *is_attach) {
     return rc;
 }
 
-const char *pssvm_stub_request(pssvm_stub_t *s, const char *line) {
+const char *zbrt_stub_request(zbrt_stub_t *s, const char *line) {
     if (s == NULL || line == NULL) return NULL;
     pthread_mutex_lock(&s->req_mu);
     rq_t r;
@@ -479,7 +479,7 @@ const char *pssvm_stub_request(pssvm_stub_t *s, const char *line) {
     return s->reply;
 }
 
-int pssvm_stub_wait_attached(pssvm_stub_t *s, int timeout_ms) {
+int zbrt_stub_wait_attached(zbrt_stub_t *s, int timeout_ms) {
     struct timespec ts;
     deadline(&ts, timeout_ms);
     pthread_mutex_lock(&s->mu);
@@ -491,12 +491,12 @@ int pssvm_stub_wait_attached(pssvm_stub_t *s, int timeout_ms) {
     return rc;
 }
 
-int pssvm_stub_on_stop(pssvm_stub_t *s, pssvm_call_t *h) {
+int zbrt_stub_on_stop(zbrt_stub_t *s, zbrt_call_t *h) {
     pthread_mutex_lock(&s->mu);
     if (s->terminate) { pthread_mutex_unlock(&s->mu); return 1; }
-    const pssvm_stop_t *st = pssvm_dbg_stop(h);
+    const zbrt_stop_t *st = zbrt_dbg_stop(h);
     if (!s->observed || st == NULL) {               /* detached meanwhile */
-        pssvm_dbg_resume(h, PSSVM_RESUME);
+        zbrt_dbg_resume(h, ZBRT_RESUME);
         pthread_mutex_unlock(&s->mu);
         return 0;
     }
@@ -544,11 +544,11 @@ int pssvm_stub_on_stop(pssvm_stub_t *s, pssvm_call_t *h) {
     int term = s->terminate, kind = s->resume_kind;
     pthread_mutex_unlock(&s->mu);
     if (term) return 1;
-    pssvm_dbg_resume(h, kind);
+    zbrt_dbg_resume(h, kind);
     return 0;
 }
 
-void pssvm_stub_exited(pssvm_stub_t *s, const char *status, const char *message) {
+void zbrt_stub_exited(zbrt_stub_t *s, const char *status, const char *message) {
     pthread_mutex_lock(&s->mu);
     if (status == NULL) status = "ok";
     if (!strcmp(status, "ok") && s->terminate) status = "terminated";
@@ -566,7 +566,7 @@ void pssvm_stub_exited(pssvm_stub_t *s, const char *status, const char *message)
     pthread_mutex_unlock(&s->mu);
 }
 
-const char *pssvm_stub_next_event(pssvm_stub_t *s, int timeout_ms) {
+const char *zbrt_stub_next_event(zbrt_stub_t *s, int timeout_ms) {
     pthread_mutex_lock(&s->mu);
     free(s->ev_out);
     s->ev_out = NULL;
@@ -587,24 +587,24 @@ const char *pssvm_stub_next_event(pssvm_stub_t *s, int timeout_ms) {
     return s->ev_out;
 }
 
-const char *pssvm_stub_state(pssvm_stub_t *s) {
+const char *zbrt_stub_state(zbrt_stub_t *s) {
     pthread_mutex_lock(&s->mu);
     const char *n = STATE_NAMES[s->state];
     pthread_mutex_unlock(&s->mu);
     return n;
 }
 
-void pssvm_stub_set_backdoor(pssvm_stub_t *s, pssvm_peek_f peek, void *ctx) {
+void zbrt_stub_set_backdoor(zbrt_stub_t *s, zbrt_peek_f peek, void *ctx) {
     pthread_mutex_lock(&s->mu);
     s->peek = peek;
     s->peek_ctx = ctx;
     pthread_mutex_unlock(&s->mu);
 }
 
-pssvm_stub_t *pssvm_stub_new(pssvm_t *e) {
-    const zbc_image_t *img = pssvm_image(e);
+zbrt_stub_t *zbrt_stub_new(zbrt_t *e) {
+    const zbc_image_t *img = zbrt_image(e);
     if (img == NULL) return NULL;
-    pssvm_stub_t *s = calloc(1, sizeof(*s));
+    zbrt_stub_t *s = calloc(1, sizeof(*s));
     s->e = e;
     s->img = img;
     pthread_mutex_init(&s->req_mu, NULL);
@@ -612,12 +612,12 @@ pssvm_stub_t *pssvm_stub_new(pssvm_t *e) {
     pthread_cond_init(&s->cv, NULL);
     pthread_cond_init(&s->ev_cv, NULL);
     s->state = S_DETACHED;
-    s->stop_on = PSSVM_STOP_ON_ERROR;
+    s->stop_on = ZBRT_STOP_ON_ERROR;
     s->root_thread = -1;
     return s;
 }
 
-void pssvm_stub_free(pssvm_stub_t *s) {
+void zbrt_stub_free(zbrt_stub_t *s) {
     if (s == NULL) return;
     while (s->ev_head) {
         ev_t *e = s->ev_head;

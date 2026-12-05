@@ -1,23 +1,23 @@
 /*
- * pssvm_dpi.c -- the host ABI (pssvm.h) in the shapes SystemVerilog DPI-C
+ * zbrt_dpi.c -- the host ABI (zbrt.h) in the shapes SystemVerilog DPI-C
  * imports take: handles as chandles, strings in, the request read field by
  * field, an answer as one u64. pssc's pssvm_pkg.sv (`PSSVM_DPI`,
- * class pssvm_engine_dpi) imports these and, directly, pssvm_abi_version,
- * pssvm_call_end, pssvm_notify and pssvm_free; it runs calls with
- * pssvm_dpi_run. Server mode (pssvm_dpi_serve ..; the daemon's sim socket,
+ * class pssvm_engine_dpi) imports these and, directly, zbrt_abi_version,
+ * zbrt_call_end, zbrt_notify and zbrt_free; it runs calls with
+ * zbrt_dpi_run. Server mode (zbrt_dpi_serve ..; the daemon's sim socket,
  * the C debug stub) is at the end.
  *
  * No svdpi.h: every argument is a plain C type (chandle = void *, string =
  * const char *, int = int32_t, longint unsigned = uint64_t), so the engine
  * library builds without a simulator.
  *
- * Call arguments are staged (pssvm_dpi_arg_push) before pssvm_dpi_call_start
+ * Call arguments are staged (zbrt_dpi_arg_push) before zbrt_dpi_call_start
  * rather than passed as an open array, which some simulators (Verilator
  * 5.052) do not compile in an import. A simulation runs one thread of DPI
  * calls, so the stage is global.
  */
-#include "pssvm.h"
-#include "pssvm_json.h"
+#include "zbrt.h"
+#include "zbrt_json.h"
 #include "zbc_events.h"
 #include <errno.h>
 #include <pthread.h>
@@ -27,37 +27,55 @@
 #include <string.h>
 
 static char     g_dpi_err[512];
-static uint64_t g_seed;
-static uint64_t g_args[ZBC_CALL_MAX_ARGS];
-static uint32_t g_nargs;
-static int      g_args_over;
 static char     g_str[64];
 static char     g_line[512];
 
-static void remember_image(pssvm_t *e, const char *path);
+static void remember_image(zbrt_t *e, const char *path);
 
-/* The queue pssvm_dpi_msg_next drains: entries "<sev digit><text>\0". */
-static zbc_host_t g_msg_host;
-static char      *g_msg_buf;
-static uint32_t   g_msg_len, g_msg_head, g_msg_cap;
-static int        g_msg_sev;
+/* The DPI staging of one engine (A1): the seed of the calls it starts, the
+ * argument stage of its next call_start and the queue zbrt_dpi_msg_next
+ * drains (entries "<sev digit><text>\0"). One per engine zbrt_dpi_load
+ * loaded, so engines in one simulation do not share them. */
+typedef struct {
+    zbrt_t     *e;
+    zbc_host_t  host;           /* host.msg_ctx: this struct */
+    uint64_t    seed;
+    uint64_t    args[ZBC_CALL_MAX_ARGS];
+    uint32_t    nargs;
+    int         args_over;
+    char       *msg_buf;
+    uint32_t    msg_len, msg_head, msg_cap;
+    int         msg_sev;
+    uint64_t    traversals;     /* A3b: action objects made (new_obj) */
+    int         seed_root;      /* traverse_seed=root: all take `seed` */
+} dpi_eng_t;
+
+#define MAX_ENGINES 16
+static dpi_eng_t *g_engs[MAX_ENGINES];
+
+/* `e`'s staging; NULL for an engine zbrt_dpi_load did not load. */
+static dpi_eng_t *eng_of(void *e) {
+    for (int i = 0; i < MAX_ENGINES && g_engs[i]; i++)
+        if (g_engs[i]->e == (zbrt_t *)e) return g_engs[i];
+    return NULL;
+}
 
 static void msg_put(void *ctx, uint32_t severity, uint64_t level, const char *txt,
                     uint32_t len) {
-    (void)ctx;
+    dpi_eng_t *d = (dpi_eng_t *)ctx;
     (void)level;
-    if (g_msg_len + len + 2 > g_msg_cap) {
-        uint32_t cap = g_msg_cap ? g_msg_cap : 4096;
-        while (g_msg_len + len + 2 > cap) cap *= 2;
-        char *b = (char *)realloc(g_msg_buf, cap);
+    if (d->msg_len + len + 2 > d->msg_cap) {
+        uint32_t cap = d->msg_cap ? d->msg_cap : 4096;
+        while (d->msg_len + len + 2 > cap) cap *= 2;
+        char *b = (char *)realloc(d->msg_buf, cap);
         if (b == NULL) return;
-        g_msg_buf = b;
-        g_msg_cap = cap;
+        d->msg_buf = b;
+        d->msg_cap = cap;
     }
-    g_msg_buf[g_msg_len++] = (char)('0' + (severity > 9 ? 9 : severity));
-    memcpy(g_msg_buf + g_msg_len, txt, len);
-    g_msg_len += len;
-    g_msg_buf[g_msg_len++] = 0;
+    d->msg_buf[d->msg_len++] = (char)('0' + (severity > 9 ? 9 : severity));
+    memcpy(d->msg_buf + d->msg_len, txt, len);
+    d->msg_len += len;
+    d->msg_buf[d->msg_len++] = 0;
 }
 
 static void dpi_err(const char *fmt, ...) {
@@ -67,7 +85,7 @@ static void dpi_err(const char *fmt, ...) {
     va_end(ap);
 }
 
-/* Load the image file `path` (`pssc build --image`). `opts` as pssvm_load,
+/* Load the image file `path` (`pssc build --image`). `opts` as zbrt_load,
  * plus `seed=N`: the seed of the calls this engine starts (default 0). */
 /* The bytes of the image file `path` (malloc'd), or NULL (g_dpi_err set). */
 static uint8_t *read_image(const char *path, long *len) {
@@ -100,7 +118,8 @@ static void ev_fwrite(void *ctx, const uint8_t *p, size_t n) {
     fwrite(p, 1, n, (FILE *)ctx);
 }
 
-static void trace_to(pssvm_t *e, const char *opts, const char *image) {
+static void trace_to(zbrt_t *e, const char *opts, const char *image,
+                     uint64_t seed) {
     const char *t = opts ? strstr(opts, "trace=") : NULL;
     if (t == NULL || (t > opts && t[-1] != ',')) return;    /* not trace_mask= */
     t += 6;
@@ -123,101 +142,212 @@ static void trace_to(pssvm_t *e, const char *opts, const char *image) {
     zbc_ev_watch(s, m ? (uint32_t)strtoul(m + 11, NULL, 0) : ZBC_EV_ALL, -1);
     const char *k[2] = {"image", "seed"};
     const char *v[2] = {image, NULL};
-    uint64_t    iv[2] = {0, g_seed};
+    uint64_t    iv[2] = {0, seed};
     zbc_ev_header_int(s, k, v, iv, 2);
-    pssvm_set_events(e, s);
+    zbrt_set_events(e, s);
 }
 
-/* The engine this file loaded. The DPI state above (g_seed, the argument
- * stage, the message queue) is process-global, not per engine (pssc
- * pssvm-plan step 6 makes it per engine on pyvm; the C engine is on hold),
- * so a second engine in one simulation would run with the first's seed and
- * share its messages. It is refused instead. */
-static void *g_loaded;
+/* The value of option `key=` in comma-separated `opts` (a whole key, so
+ * "seed=" does not match inside "traverse_seed="), or NULL. */
+static const char *opt_at(const char *opts, const char *key) {
+    size_t k = strlen(key);
+    for (const char *p = opts; p && (p = strstr(p, key)) != NULL; p += k)
+        if (p == opts || p[-1] == ',') return p + k;
+    return NULL;
+}
 
-void *pssvm_dpi_load(const char *path, const char *opts) {
+void *zbrt_dpi_load(const char *path, const char *opts) {
     g_dpi_err[0] = 0;
-    if (g_loaded != NULL) {
-        dpi_err("%s: the C engine runs one engine per simulation (its DPI "
-                "staging is process-global); load the image once", path);
+    int slot = 0;
+    while (slot < MAX_ENGINES && g_engs[slot]) slot++;
+    if (slot == MAX_ENGINES) {
+        dpi_err("%s: more than %d engines in one simulation", path, MAX_ENGINES);
         return NULL;
     }
     long n = 0;
     uint8_t *buf = read_image(path, &n);
     if (buf == NULL) return NULL;
-    pssvm_t *e = pssvm_load(buf, (size_t)n, opts);
+    zbrt_t *e = zbrt_load(buf, (size_t)n, opts);
     free(buf);      /* the engine keeps its own copy */
     if (e == NULL) {
-        const char *m = pssvm_error(NULL, NULL);
+        const char *m = zbrt_error(NULL, NULL);
         dpi_err("%s: %s", path, m ? m : "load failed");
         return NULL;
     }
-    const char *s = opts ? strstr(opts, "seed=") : NULL;
-    g_seed = s ? strtoull(s + 5, NULL, 0) : 0;
+    dpi_eng_t *d = (dpi_eng_t *)calloc(1, sizeof(*d));
+    d->e = e;
+    const char *s = opt_at(opts, "seed=");
+    d->seed = s ? strtoull(s, NULL, 0) : 0;
+    const char *ts = opt_at(opts, "traverse_seed=");
+    d->seed_root = ts && strncmp(ts, "root", 4) == 0;
     const char *v = opts ? strstr(opts, "verbosity=") : NULL;
-    g_msg_host.message   = msg_put;
-    g_msg_host.verbosity = v ? (uint32_t)strtoul(v + 10, NULL, 10) : 0;
-    pssvm_set_host(e, &g_msg_host);
-    trace_to(e, opts, path);
+    d->host.message   = msg_put;
+    d->host.msg_ctx   = d;
+    d->host.verbosity = v ? (uint32_t)strtoul(v + 10, NULL, 10) : 0;
+    zbrt_set_host(e, &d->host);
+    /* A2c: `host_apis=a|b` (default: pssunit_pkg on a pssc test image, whose
+     * checks the engine serves, as pssc's pyvm face): not the host's imports */
+    const char *ha = opts ? strstr(opts, "host_apis=") : NULL;
+    if (ha) {
+        char names[256];
+        size_t k = strcspn(ha + 10, ",");
+        if (k >= sizeof(names)) k = sizeof(names) - 1;
+        memcpy(names, ha + 10, k);
+        names[k] = 0;
+        for (char *c = names; *c; c++)
+            if (*c == '|') *c = ',';
+        zbrt_set_host_apis(e, names);
+    } else if (zbrt_meta(e, "pssc.native")) {
+        zbrt_set_host_apis(e, "pssunit_pkg");
+    }
+    trace_to(e, opts, path, d->seed);
     remember_image(e, path);
-    g_loaded = e;
+    g_engs[slot] = d;
     return e;
 }
 
 /* message()/error()/fatal() text the runs produced, oldest first; "" when
  * none is left. The severity (ZBC_MSG_SEV_*) of the last one returned is
- * pssvm_dpi_msg_sev. One queue for every engine loaded here (as g_seed). */
-const char *pssvm_dpi_msg_next(void *e) {
-    (void)e;
-    if (g_msg_head == g_msg_len) {
-        g_msg_head = g_msg_len = 0;
+ * zbrt_dpi_msg_sev. Each engine has its own queue. */
+const char *zbrt_dpi_msg_next(void *e) {
+    dpi_eng_t *d = eng_of(e);
+    if (d == NULL || d->msg_head == d->msg_len) {
+        if (d) d->msg_head = d->msg_len = 0;
         return "";
     }
-    const char *m = g_msg_buf + g_msg_head;
-    g_msg_sev = (uint8_t)*m - '0';
-    g_msg_head += (uint32_t)strlen(m) + 1;
+    const char *m = d->msg_buf + d->msg_head;
+    d->msg_sev = (uint8_t)*m - '0';
+    d->msg_head += (uint32_t)strlen(m) + 1;
     return m + 1;
 }
 
-int pssvm_dpi_msg_sev(void *e) { (void)e; return g_msg_sev; }
+int zbrt_dpi_msg_sev(void *e) {
+    dpi_eng_t *d = eng_of(e);
+    return d ? d->msg_sev : 0;
+}
 
 /* Build the component tree; again (a clean model) when one is built. */
-int pssvm_dpi_construct(void *e, const char *root_type) {
-    return pssvm_fresh((pssvm_t *)e, root_type);
+int zbrt_dpi_construct(void *e, const char *root_type) {
+    dpi_eng_t *d = eng_of(e);
+    if (d) d->traversals = 0;
+    return zbrt_fresh((zbrt_t *)e, root_type);
 }
 
 /* Stage one argument (value ABI: one u64 leaf) of the next call_start. */
-void pssvm_dpi_arg_push(void *e, uint64_t v) {
-    (void)e;
-    if (g_nargs < ZBC_CALL_MAX_ARGS) g_args[g_nargs++] = v;
-    else g_args_over = 1;
+void zbrt_dpi_arg_push(void *e, uint64_t v) {
+    dpi_eng_t *d = eng_of(e);
+    if (d == NULL) return;
+    if (d->nargs < ZBC_CALL_MAX_ARGS) d->args[d->nargs++] = v;
+    else d->args_over = 1;
 }
 
 /* Start `entry` with the staged arguments (and clear the stage). NULL:
- * refused (pssvm_dpi_error(e, NULL)). */
-void *pssvm_dpi_call_start(void *e, const char *entry, const char *comp_path) {
+ * refused (zbrt_dpi_error(e, NULL)). */
+void *zbrt_dpi_call_start(void *e, const char *entry, const char *comp_path) {
     uint8_t a[8 * ZBC_CALL_MAX_ARGS];
-    uint32_t n = g_nargs;
-    int over = g_args_over;
-    g_nargs = 0;
-    g_args_over = 0;
+    dpi_eng_t *d = eng_of(e);
     g_dpi_err[0] = 0;
+    if (d == NULL) {
+        dpi_err("%s: not an engine zbrt_dpi_load loaded", entry ? entry : "");
+        return NULL;
+    }
+    uint32_t n = d->nargs;
+    int over = d->args_over;
+    d->nargs = 0;
+    d->args_over = 0;
     if (over) {
         dpi_err("more than %d arguments for %s", ZBC_CALL_MAX_ARGS, entry ? entry : "");
         return NULL;
     }
     for (uint32_t i = 0; i < n; i++)
-        for (int b = 0; b < 8; b++) a[8 * i + b] = (uint8_t)(g_args[i] >> (8 * b));
-    return pssvm_call_start((pssvm_t *)e, entry, comp_path, a, 8u * n, g_seed);
+        for (int b = 0; b < 8; b++) a[8 * i + b] = (uint8_t)(d->args[i] >> (8 * b));
+    return zbrt_call_start((zbrt_t *)e, entry, comp_path, a, 8u * n, d->seed);
 }
 
-/* Requests SV took (pssvm_dpi_take), by call and req_id, until completed.
+/* A3b: object handles over zbrt_new_obj..zbrt_obj_field, as pyvm's face
+ * (pssvm_dpi_shim.py new_obj..field): 0 (or -1 for release_obj) on a
+ * refusal, its text zbrt_dpi_error(e, NULL). */
+
+/* The seed of the next action object (shim `_obj_seed`): the n-th takes the
+ * load seed when n == 0 or traverse_seed=root, else fork_seed(seed, n). */
+static uint64_t obj_seed(dpi_eng_t *d) {
+    uint64_t n = d->traversals++;
+    if (d->seed_root || n == 0) return d->seed;
+    return (d->seed ^ (n * 0x9E3779B97F4A7C15ull)) * 6364136223846793005ull
+           + 1442695040888963407ull;
+}
+
+static int dpi_status(void *e, int r) {
+    if (r > 0) return r;
+    if (zbrt_error((zbrt_t *)e, NULL) == NULL) dpi_err("refused (status %d)", r);
+    return 0;
+}
+
+int zbrt_dpi_new_obj(void *e, const char *type, int parent) {
+    dpi_eng_t *d = eng_of(e);
+    g_dpi_err[0] = 0;
+    if (d == NULL) {
+        dpi_err("new_obj: not an engine zbrt_dpi_load loaded");
+        return 0;
+    }
+    /* an action new takes its seed even when refused, as the shim does */
+    uint64_t seed = parent ? obj_seed(d) : d->seed;
+    return dpi_status(e, zbrt_new_obj((zbrt_t *)e, type, parent, seed));
+}
+
+int zbrt_dpi_sub(void *e, int parent, const char *path) {
+    g_dpi_err[0] = 0;
+    return dpi_status(e, zbrt_sub((zbrt_t *)e, parent, path));
+}
+
+/* A call on handle `obj` with the staged arguments; NULL: refused. */
+void *zbrt_dpi_call_obj(void *e, int obj, const char *method) {
+    uint8_t a[8 * ZBC_CALL_MAX_ARGS];
+    dpi_eng_t *d = eng_of(e);
+    g_dpi_err[0] = 0;
+    if (d == NULL) {
+        dpi_err("call_obj: not an engine zbrt_dpi_load loaded");
+        return NULL;
+    }
+    uint32_t n = d->nargs;
+    int over = d->args_over;
+    d->nargs = 0;
+    d->args_over = 0;
+    if (over) {
+        dpi_err("more than %d arguments for call_obj", ZBC_CALL_MAX_ARGS);
+        return NULL;
+    }
+    for (uint32_t i = 0; i < n; i++)
+        for (int b = 0; b < 8; b++) a[8 * i + b] = (uint8_t)(d->args[i] >> (8 * b));
+    return zbrt_call_obj((zbrt_t *)e, obj, method ? method : "", a, 8u * n);
+}
+
+int zbrt_dpi_release_obj(void *e, int obj) {
+    g_dpi_err[0] = 0;
+    return zbrt_release_obj((zbrt_t *)e, obj) == 0 ? 0 : -1;
+}
+
+uint64_t zbrt_dpi_field(void *e, int obj, const char *name) {
+    uint64_t v = 0;
+    g_dpi_err[0] = 0;
+    if (zbrt_obj_field((zbrt_t *)e, obj, name, &v) != 0) return 0;
+    return v;
+}
+
+/* A field override on handle `obj` (pyvm Handles.pin): 0, or -1 with the
+ * refusal in zbrt_dpi_error. */
+int zbrt_dpi_pin(void *e, int obj, const char *path, const char *value) {
+    g_dpi_err[0] = 0;
+    return zbrt_pin((zbrt_t *)e, obj, path ? path : "", value ? value : "") == 0 ? 0 : -1;
+}
+
+/* Requests SV took (zbrt_dpi_take), by call and req_id, until completed.
  * An entry a later take of the same (call, req_id) finds is stale (its call
  * ended) and is reused. */
 #define DPI_TAKEN_MAX 256
 #define DPI_RET_MAX   32    /* a struct result's fields: ZBC_CALL_MAX_ARGS */
 static struct {
-    void *h; int rid; const pssvm_req_t *r;
+    void *h; int rid; const zbrt_req_t *r;
     uint64_t ret[DPI_RET_MAX];      /* a struct result, staged by set_ret */
     int      n_set;                 /* fields staged (highest index + 1) */
 } g_taken[DPI_TAKEN_MAX];
@@ -229,15 +359,15 @@ static int taken_slot(void *h, int rid) {
 }
 
 /* rid -1: what the run status says (WAIT's on and delay, STOP's src_ref). */
-static const pssvm_req_t *dpi_req(void *h, int rid) {
-    if (rid < 0) return pssvm_request((pssvm_call_t *)h);
+static const zbrt_req_t *dpi_req(void *h, int rid) {
+    if (rid < 0) return zbrt_request((zbrt_call_t *)h);
     int i = taken_slot(h, rid);
     return i < 0 ? NULL : g_taken[i].r;
 }
 
-/* The next new request (after PSSVM_REQS): its req_id, -1 when none. */
-int pssvm_dpi_take(void *h) {
-    const pssvm_req_t *r = pssvm_take((pssvm_call_t *)h);
+/* The next new request (after ZBRT_REQS): its req_id, -1 when none. */
+int zbrt_dpi_take(void *h) {
+    const zbrt_req_t *r = zbrt_take((zbrt_call_t *)h);
     if (r == NULL) return -1;
     int i = taken_slot(h, (int)r->req_id);
     for (int j = 0; i < 0 && j < DPI_TAKEN_MAX; j++)
@@ -251,8 +381,8 @@ int pssvm_dpi_take(void *h) {
     return (int)r->req_id;
 }
 
-int pssvm_dpi_req_int(void *h, int rid, const char *field) {
-    const pssvm_req_t *r = dpi_req(h, rid);
+int zbrt_dpi_req_int(void *h, int rid, const char *field) {
+    const zbrt_req_t *r = dpi_req(h, rid);
     if (r == NULL || field == NULL) return 0;
     if (!strcmp(field, "status"))   return r->status;
     if (!strcmp(field, "req_id"))   return (int)r->req_id;
@@ -266,15 +396,16 @@ int pssvm_dpi_req_int(void *h, int rid, const char *field) {
     if (!strcmp(field, "blocking")) return (int)r->blocking;
     if (!strcmp(field, "has_ret"))  return (int)r->has_ret;
     if (!strcmp(field, "nret"))     return r->nret > 1 ? (int)r->nret : 0;
-    /* SV's pssvm_wait_on_e: TIME 0, EVENT 1, REQS 2 */
+    /* SV's wait_on_e: TIME 0, EVENT 1, REQS 2, TURN 3 */
     if (!strcmp(field, "on"))
-        return r->on == PSSVM_ON_EVENT ? 1 : r->on == PSSVM_ON_REQS ? 2 : 0;
+        return r->on == ZBRT_ON_EVENT ? 1 : r->on == ZBRT_ON_REQS ? 2
+             : r->on == ZBRT_ON_TURN ? 3 : 0;
     if (!strcmp(field, "bound"))    return (int)r->bound;
     return 0;
 }
 
-uint64_t pssvm_dpi_req_u64(void *h, int rid, const char *field) {
-    const pssvm_req_t *r = dpi_req(h, rid);
+uint64_t zbrt_dpi_req_u64(void *h, int rid, const char *field) {
+    const zbrt_req_t *r = dpi_req(h, rid);
     if (r == NULL || field == NULL) return 0;
     if (!strcmp(field, "addr"))  return r->addr;
     if (!strcmp(field, "data"))  return r->data;
@@ -285,23 +416,24 @@ uint64_t pssvm_dpi_req_u64(void *h, int rid, const char *field) {
 /* name (an import's; "" when the image has none), src_ref (its index, ""
  * when unknown), reason ("": the engine gives none). Valid until the next
  * call. */
-const char *pssvm_dpi_req_str(void *h, int rid, const char *field) {
-    const pssvm_req_t *r = dpi_req(h, rid);
+const char *zbrt_dpi_req_str(void *h, int rid, const char *field) {
+    const zbrt_req_t *r = dpi_req(h, rid);
     g_str[0] = 0;
     if (r == NULL || field == NULL) return g_str;
     if (!strcmp(field, "name") && r->name) return r->name;
+    if (!strcmp(field, "stim_id") && r->stim_id) return r->stim_id;
     if (!strcmp(field, "src_ref") && r->src_ref != 0xFFFFFFFFu && r->src_ref != 0)
         snprintf(g_str, sizeof(g_str), "%u", (unsigned)r->src_ref);
     return g_str;
 }
 
-int pssvm_dpi_req_nargs(void *h, int rid) {
-    const pssvm_req_t *r = dpi_req(h, rid);
+int zbrt_dpi_req_nargs(void *h, int rid) {
+    const zbrt_req_t *r = dpi_req(h, rid);
     return r ? (int)(r->args_len / 8) : 0;
 }
 
-uint64_t pssvm_dpi_req_arg(void *h, int rid, int i) {
-    const pssvm_req_t *r = dpi_req(h, rid);
+uint64_t zbrt_dpi_req_arg(void *h, int rid, int i) {
+    const zbrt_req_t *r = dpi_req(h, rid);
     if (r == NULL || i < 0 || (size_t)i >= r->args_len / 8) return 0;
     uint64_t v = 0;
     for (int b = 7; b >= 0; b--) v = (v << 8) | r->args[8 * i + b];
@@ -310,11 +442,11 @@ uint64_t pssvm_dpi_req_arg(void *h, int rid, int i) {
 
 /* Stage field `i` of taken request `rid`'s struct result ("nret" fields;
  * a one-field struct may answer through `data` instead);
- * pssvm_dpi_complete then answers with the staged fields (no open array:
+ * zbrt_dpi_complete then answers with the staged fields (no open array:
  * Verilator 5.052 cannot compile one in an import). */
-int pssvm_dpi_set_ret(void *h, int rid, int i, uint64_t v) {
+int zbrt_dpi_set_ret(void *h, int rid, int i, uint64_t v) {
     int k = taken_slot(h, rid);
-    if (k < 0 || i < 0 || i >= DPI_RET_MAX) return PSSVM_E_ARGS;
+    if (k < 0 || i < 0 || i >= DPI_RET_MAX) return ZBRT_E_ARGS;
     g_taken[k].ret[i] = v;
     if (i >= g_taken[k].n_set) g_taken[k].n_set = i + 1;
     return 0;
@@ -322,17 +454,17 @@ int pssvm_dpi_set_ret(void *h, int rid, int i, uint64_t v) {
 
 /* Answer taken request `rid`: a read's data or an import's result; `data`
  * is ignored where the request wants no answer (a write, a void import)
- * and for a struct result, whose fields pssvm_dpi_set_ret staged. */
-int pssvm_dpi_complete(void *h, int rid, uint64_t data) {
+ * and for a struct result, whose fields zbrt_dpi_set_ret staged. */
+int zbrt_dpi_complete(void *h, int rid, uint64_t data) {
     int i = taken_slot(h, rid);
-    if (i < 0) return PSSVM_E_STATE;
-    const pssvm_req_t *r = g_taken[i].r;
+    if (i < 0) return ZBRT_E_STATE;
+    const zbrt_req_t *r = g_taken[i].r;
     uint8_t b[8 * DPI_RET_MAX];
     size_t len = 8;
-    if ((r->api == PSSVM_API_MEM && r->kind == 1)
-            || (r->api != PSSVM_API_MEM && !r->has_ret))
+    if ((r->api == ZBRT_API_MEM && r->kind == 1)
+            || (r->api != ZBRT_API_MEM && !r->has_ret))
         len = 0;
-    if (len && r->api != PSSVM_API_MEM && (r->nret > 1 || g_taken[i].n_set)) {
+    if (len && r->api != ZBRT_API_MEM && (r->nret > 1 || g_taken[i].n_set)) {
         uint32_t n = r->nret < DPI_RET_MAX ? r->nret : DPI_RET_MAX;
         for (uint32_t f = 0; f < n; f++)
             for (int k = 0; k < 8; k++)
@@ -342,31 +474,31 @@ int pssvm_dpi_complete(void *h, int rid, uint64_t data) {
         for (int k = 0; k < 8; k++) b[k] = (uint8_t)(data >> (8 * k));
     }
     g_taken[i].r = NULL;
-    return pssvm_complete((pssvm_call_t *)h, (uint32_t)rid, b, len);
+    return zbrt_complete((zbrt_call_t *)h, (uint32_t)rid, b, len);
 }
 
-uint64_t pssvm_dpi_result(void *h) {
+uint64_t zbrt_dpi_result(void *h) {
     uint8_t b[8] = {0};
     uint64_t v = 0;
-    pssvm_result((pssvm_call_t *)h, b, sizeof(b));
+    zbrt_result((zbrt_call_t *)h, b, sizeof(b));
     for (int i = 7; i >= 0; i--) v = (v << 8) | b[i];
     return v;
 }
 
-/* F5.6: field `name` of call `h`'s action object after DONE (pssvm_call_field);
+/* F5.6: field `name` of call `h`'s action object after DONE (zbrt_call_field);
  * 0 and the call's error set if it has none. */
-uint64_t pssvm_dpi_obj_field(void *h, const char *name) {
+uint64_t zbrt_dpi_obj_field(void *h, const char *name) {
     uint64_t v = 0;
-    pssvm_call_field((pssvm_call_t *)h, name, &v);
+    zbrt_call_field((zbrt_call_t *)h, name, &v);
     return v;
 }
 
 /* The last error of call `h`, else of engine `e`, else of a load: "" when
  * none. */
-const char *pssvm_dpi_error(void *e, void *h) {
+const char *zbrt_dpi_error(void *e, void *h) {
     const char *m = NULL;
-    if (h != NULL) m = pssvm_error((pssvm_t *)e, (pssvm_call_t *)h);
-    if (m == NULL && e != NULL) m = pssvm_error((pssvm_t *)e, NULL);
+    if (h != NULL) m = zbrt_error((zbrt_t *)e, (zbrt_call_t *)h);
+    if (m == NULL && e != NULL) m = zbrt_error((zbrt_t *)e, NULL);
     if (m == NULL && g_dpi_err[0]) m = g_dpi_err;
     return m ? m : "";
 }
@@ -380,7 +512,7 @@ const char *pssvm_dpi_error(void *e, void *h) {
 /* Column `col` of the `i`th line tagged `tag`, or "". Valid until the next
  * call. */
 static const char *native_field(void *e, const char *tag, int i, int col) {
-    const char *p = pssvm_meta((pssvm_t *)e, "pssc.native");
+    const char *p = zbrt_meta((zbrt_t *)e, "pssc.native");
     size_t tl = tag ? strlen(tag) : 0;
     g_line[0] = 0;
     if (p == NULL || tag == NULL || i < 0) return g_line;
@@ -406,49 +538,124 @@ static const char *native_field(void *e, const char *tag, int i, int col) {
 }
 
 /* Test `i` as `comp::fn`; "" past the last. */
-const char *pssvm_dpi_test_name(void *e, int i) { return native_field(e, "test", i, 1); }
+const char *zbrt_dpi_test_name(void *e, int i) { return native_field(e, "test", i, 1); }
 
 /* The error test `i` expects (`@pssunit_pkg::expect_error`), or "". */
-const char *pssvm_dpi_test_expect(void *e, int i) { return native_field(e, "test", i, 2); }
+const char *zbrt_dpi_test_expect(void *e, int i) { return native_field(e, "test", i, 2); }
 
 /* Session, setup or teardown function `i` (`kind`); "" past the last. */
-/* F5.4a: executor id <-> path (pssvm_exec_id/_path); -1 / "": none. */
-int pssvm_dpi_exec_id(void *e, const char *path) {
-    return pssvm_exec_id((pssvm_t *)e, path);
+/* F5.4a: executor id <-> path (zbrt_exec_id/_path); -1 / "": none. */
+int zbrt_dpi_exec_id(void *e, const char *path) {
+    return zbrt_exec_id((zbrt_t *)e, path);
 }
 
-/* F5.5a: host-fed channel id (pssvm_event_id); -1: none. */
-int pssvm_dpi_event_id(void *e, const char *path) {
-    return pssvm_event_id((pssvm_t *)e, path);
+/* F5.5a: host-fed channel id (zbrt_event_id); -1: none. */
+int zbrt_dpi_event_id(void *e, const char *path) {
+    return zbrt_event_id((zbrt_t *)e, path);
 }
 
-/* F5.7: one tick is 10^time_exp s (pssvm_time_exp). */
-int pssvm_dpi_time_exp(void *e) {
-    return pssvm_time_exp((pssvm_t *)e);
+/* F5.7: one tick is 10^time_exp s (zbrt_time_exp). */
+int zbrt_dpi_time_exp(void *e) {
+    return zbrt_time_exp((zbrt_t *)e);
 }
 
-const char *pssvm_dpi_exec_path(void *e, int id) {
-    const char *p = id < 0 ? NULL : pssvm_exec_path((pssvm_t *)e, (uint32_t)id);
+const char *zbrt_dpi_exec_path(void *e, int id) {
+    const char *p = id < 0 ? NULL : zbrt_exec_path((zbrt_t *)e, (uint32_t)id);
     return p ? p : "";
+}
+
+/* A2c: catalog and hash queries (zbrt_root_candidate..zbrt_api_check); "" for
+ * none or an error (unknown action), as the SV face returns. */
+#define DPI_STR(p) ((p) ? (p) : "")
+const char *zbrt_dpi_root_candidate(void *e, int i) {
+    return i < 0 ? "" : DPI_STR(zbrt_root_candidate((zbrt_t *)e, (uint32_t)i));
+}
+const char *zbrt_dpi_action_name(void *e, int i) {
+    return i < 0 ? "" : DPI_STR(zbrt_action_name((zbrt_t *)e, (uint32_t)i));
+}
+const char *zbrt_dpi_action_field(void *e, const char *action, int i) {
+    return i < 0 ? "" : DPI_STR(zbrt_action_field((zbrt_t *)e, action, (uint32_t)i));
+}
+const char *zbrt_dpi_instance_path(void *e, int i) {
+    return i < 0 ? "" : DPI_STR(zbrt_instance_path((zbrt_t *)e, (uint32_t)i));
+}
+const char *zbrt_dpi_instance_type(void *e, int i) {
+    return i < 0 ? "" : DPI_STR(zbrt_instance_type((zbrt_t *)e, (uint32_t)i));
+}
+const char *zbrt_dpi_api_hash(void *e) { return DPI_STR(zbrt_api_hash((zbrt_t *)e)); }
+const char *zbrt_dpi_import_hash(void *e) { return DPI_STR(zbrt_import_hash((zbrt_t *)e)); }
+const char *zbrt_dpi_import_sigs(void *e) { return DPI_STR(zbrt_import_sigs((zbrt_t *)e)); }
+const char *zbrt_dpi_entry_hash(void *e, const char *sym) {
+    return DPI_STR(zbrt_entry_hash((zbrt_t *)e, sym));
+}
+int zbrt_dpi_api_id(void *e, const char *name) { return zbrt_api_id((zbrt_t *)e, name); }
+int zbrt_dpi_missing_links(void *e, const char *linked) {
+    return zbrt_missing_links((zbrt_t *)e, linked);
+}
+/* A8b: zbrt_step / zbrt_pending for SV (pyvm shim Engine.step, pending,
+ * next_time): the runs made, the ZBRT_PEND_* mask, the earliest timer in
+ * ticks (-1: none). */
+int zbrt_dpi_step(void *e, int budget) {
+    return zbrt_step((zbrt_t *)e, budget < 0 ? 0u : (uint32_t)budget);
+}
+int zbrt_dpi_pending(void *e) {
+    uint32_t ready, reqs;
+    int64_t t;
+    return (int)zbrt_pending((zbrt_t *)e, &ready, &reqs, &t);
+}
+int64_t zbrt_dpi_next_time(void *e) {
+    uint32_t ready, reqs;
+    int64_t t = -1;
+    zbrt_pending((zbrt_t *)e, &ready, &reqs, &t);
+    return t;
+}
+/* A7b: the fatal the engine stopped on, located as pyvm's HostEvent
+ * (`file:line: msg` when it has a place); "" when none. */
+const char *zbrt_dpi_fatal(void *e) {
+    const char *m = zbrt_fatal((zbrt_t *)e), *p = zbrt_fatal_error((zbrt_t *)e);
+    static char out[2048];
+    jv x;
+    snprintf(out, sizeof(out), "%s", m);
+    if (m[0] && jparse(&p, &x, 0) == 0) {
+        jv *f = jget(&x, "file"), *l = jget(&x, "line");
+        if (f && f->t == J_STR && f->s[0] && jisint(l) && l->i)
+            snprintf(out, sizeof(out), "%s:%lld: %s", f->s, (long long)l->i, m);
+        jfree(&x);
+    }
+    return out;
+}
+const char *zbrt_dpi_api_check(void *e, const char *spec) {
+    return DPI_STR(zbrt_api_check((zbrt_t *)e, spec));
 }
 
 /* F6.3a: the text of model string `idx` (an import's string argument), "" out of range. */
-const char *pssvm_dpi_string(void *e, int idx) {
-    const char *p = idx < 0 ? NULL : pssvm_string((pssvm_t *)e, (uint32_t)idx);
+const char *zbrt_dpi_string(void *e, int idx) {
+    const char *p = idx < 0 ? NULL : zbrt_string((zbrt_t *)e, (uint32_t)idx);
     return p ? p : "";
 }
 
-const char *pssvm_dpi_hook(void *e, const char *kind, int i) {
+const char *zbrt_dpi_hook(void *e, const char *kind, int i) {
     return native_field(e, kind, i, 1);
 }
 
+/* A10c2: a bench report (pyvm shim `report`): a failing one is counted
+ * and its attribution line printed. 0, or -1 (not a JSON object). */
+int zbrt_dpi_report(void *e, const char *kind, uint64_t t_fs, const char *js) {
+    char line[2048];
+    int r = zbrt_report((zbrt_t *)e, kind, t_fs, js, line, sizeof(line));
+    if (r == 1) { printf("%s\n", line); fflush(stdout); }
+    return r < 0 ? -1 : 0;
+}
+
+int zbrt_dpi_bench_failed(void *e) { return (int)zbrt_bench_failed((zbrt_t *)e); }
+
 /* pssunit checks failed so far: the ledgers' n_fail slots, summed. */
-int pssvm_dpi_checks_failed(void *e) {
-    size_t n = pssvm_comp_read((pssvm_t *)e, NULL, 0);
+int zbrt_dpi_checks_failed(void *e) {
+    size_t n = zbrt_comp_read((zbrt_t *)e, NULL, 0);
     if (n == 0) return 0;
     uint64_t *slots = (uint64_t *)malloc(n * sizeof(uint64_t));
     if (slots == NULL) return 0;
-    pssvm_comp_read((pssvm_t *)e, slots, n);
+    zbrt_comp_read((zbrt_t *)e, slots, n);
     long total = 0;
     for (int i = 0; *native_field(e, "fail", i, 1); i++) {
         unsigned long s = strtoul(g_line, NULL, 10);
@@ -464,11 +671,11 @@ int pssvm_dpi_checks_failed(void *e) {
  * answers its requests: newline-delimited JSON, one request
  * {"seq","cmd","args"} per line, replies {"seq","ok","body"|"error"},
  * events {"event","body"} (each body with the sim time `t`, fs). A reader
- * thread queues requests; the SV thread answers them in pssvm_dpi_poll
+ * thread queues requests; the SV thread answers them in zbrt_dpi_poll
  * (ping, info, end, run, resume, reload). `debug` {on} is answered on the
- * reader thread: it puts the C debug stub (pssvm_stub.c) on the engine;
+ * reader thread: it puts the C debug stub (zbrt_stub.c) on the engine;
  * while one is on, the requests that are not the session's go to it on the
- * reader thread (the SV thread may be stopped in pssvm_dpi_run), and an
+ * reader thread (the SV thread may be stopped in zbrt_dpi_run), and an
  * event pump thread forwards its events. One server per simulation. */
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -479,9 +686,9 @@ int pssvm_dpi_checks_failed(void *e) {
 #define SIM_PROTOCOL 1
 #define MAX_IMAGES   16
 
-static struct { pssvm_t *e; char *path; } g_images[MAX_IMAGES];
+static struct { zbrt_t *e; char *path; } g_images[MAX_IMAGES];
 
-static void remember_image(pssvm_t *e, const char *path) {
+static void remember_image(zbrt_t *e, const char *path) {
     int slot = -1;
     for (int i = 0; i < MAX_IMAGES; i++) {
         if (g_images[i].e == e) { slot = i; break; }
@@ -493,7 +700,7 @@ static void remember_image(pssvm_t *e, const char *path) {
     g_images[slot].path = strdup(path ? path : "");
 }
 
-static const char *image_of(pssvm_t *e) {
+static const char *image_of(zbrt_t *e) {
     for (int i = 0; i < MAX_IMAGES; i++)
         if (g_images[i].e == e && e != NULL) return g_images[i].path;
     return "";
@@ -502,7 +709,7 @@ static const char *image_of(pssvm_t *e) {
 typedef struct qn { char *line; struct qn *next; } qn_t;
 
 typedef struct {
-    pssvm_t        *e;
+    zbrt_t        *e;
     int             fd;
     char            session[128];
     char           *info;          /* the registration, a JSON object */
@@ -520,9 +727,9 @@ typedef struct {
     int             held;
     char           *held_why;
     int             resume;        /* -1: none yet; 0/1: rerun */
-    pssvm_stub_t   *stub;
+    zbrt_stub_t   *stub;
     int             pump_stop;
-    int             in_stop;       /* the SV thread is in pssvm_stub_on_stop */
+    int             in_stop;       /* the SV thread is in zbrt_stub_on_stop */
     char           *rb;            /* read buffer */
     size_t          rn, rcap;
 } srv_t;
@@ -709,13 +916,13 @@ static int truthy(jv *x) {
 
 static void *pump_main(void *arg) {
     srv_t *s = (srv_t *)arg;
-    pssvm_stub_t *st = s->stub;
+    zbrt_stub_t *st = s->stub;
     for (;;) {
         pthread_mutex_lock(&s->mu);
         int stop = s->pump_stop || s->closed;
         pthread_mutex_unlock(&s->mu);
         if (stop) break;
-        const char *ev = pssvm_stub_next_event(st, 200);
+        const char *ev = zbrt_stub_next_event(st, 200);
         if (ev == NULL) continue;
         jv m;
         const char *p = ev;
@@ -740,20 +947,20 @@ static void *pump_main(void *arg) {
  * gone). */
 static void stub_off(srv_t *s) {
     pthread_mutex_lock(&s->mu);
-    pssvm_stub_t *st = s->stub;
+    zbrt_stub_t *st = s->stub;
     s->stub = NULL;
     s->pump_stop = 1;
     pthread_mutex_unlock(&s->mu);
     if (st == NULL) return;
-    const char *state = pssvm_stub_state(st);
+    const char *state = zbrt_stub_state(st);
     if (strcmp(state, "detached") && strcmp(state, "exited"))
-        pssvm_stub_request(st, "{\"seq\":0,\"cmd\":\"detach\"}");
+        zbrt_stub_request(st, "{\"seq\":0,\"cmd\":\"detach\"}");
     pthread_mutex_lock(&s->mu);
     while (s->in_stop) pthread_cond_wait(&s->cv, &s->mu);
     pthread_mutex_unlock(&s->mu);
     if (s->has_pump) pthread_join(s->pump, NULL);
     s->has_pump = 0;
-    pssvm_stub_free(st);
+    zbrt_stub_free(st);
 }
 
 /* `debug` {on}: on the reader thread. */
@@ -764,7 +971,7 @@ static void on_debug(srv_t *s, const char *seq, jv *args) {
         send_ok(s, seq, "{}");
         return;
     }
-    pssvm_stub_t *st = pssvm_stub_new(s->e);
+    zbrt_stub_t *st = zbrt_stub_new(s->e);
     if (st == NULL) {
         send_err(s, seq, "failed", "no image loaded");
         return;
@@ -804,7 +1011,7 @@ static void *reader_main(void *arg) {
                 on_debug(s, seq, jget(&msg, "args"));
                 free(seq);
             } else if (s->stub != NULL && !session_cmd(cmd->s)) {
-                const char *r = pssvm_stub_request(s->stub, line);
+                const char *r = zbrt_stub_request(s->stub, line);
                 if (r) send_line(s, r, strlen(r));
             } else {
                 qn_t *q = calloc(1, sizeof(*q));
@@ -876,7 +1083,7 @@ static const char *jstr(jv *o, const char *k) {
  * the one loaded, rebuilt in place) becomes the engine's next generation, at
  * once (requests are answered between calls). A refusal is error `refused`,
  * its `detail` {code, reason, message, changes} as the Python shim's, and
- * leaves the engine as it was. pssvm_reload clears breakpoints: a debugger
+ * leaves the engine as it was. zbrt_reload clears breakpoints: a debugger
  * that is on re-sends them (reply `breaks_cleared`). */
 static void on_reload(srv_t *s, const char *seq, jv *args) {
     const char *path = jstr(args, "image");
@@ -894,12 +1101,12 @@ static void on_reload(srv_t *s, const char *seq, jv *args) {
         free(p);
         return;
     }
-    uint64_t old = pssvm_generation(s->e);
-    int rc = pssvm_reload(s->e, buf, (size_t)n,
-                          truthy(jget(args, "strict")) ? PSSVM_R_STRICT : 0);
+    uint64_t old = zbrt_generation(s->e);
+    int rc = zbrt_reload(s->e, buf, (size_t)n,
+                          truthy(jget(args, "strict")) ? ZBRT_R_STRICT : 0);
     free(buf);
-    if (rc != PSSVM_OK) {
-        const char *m = pssvm_error(s->e, NULL);
+    if (rc != ZBRT_OK) {
+        const char *m = zbrt_error(s->e, NULL);
         jv ej;                         /* {"message", "status", "halted_op"} */
         const char *ep = m ? m : "";
         int parsed = jparse(&ep, &ej, 0) == 0;
@@ -907,11 +1114,11 @@ static void on_reload(srv_t *s, const char *seq, jv *args) {
         m = m && *m ? m : "reload failed";
         const char *colon = strchr(m, ':');
         char reason[32] = "image";
-        if (rc == PSSVM_E_API && colon && colon - m < (long)sizeof(reason)) {
+        if (rc == ZBRT_E_API && colon && colon - m < (long)sizeof(reason)) {
             memcpy(reason, m, (size_t)(colon - m));
             reason[colon - m] = 0;
         }
-        const char *why = rc == PSSVM_E_API && colon ? colon + 1 : m;
+        const char *why = rc == ZBRT_E_API && colon ? colon + 1 : m;
         while (*why == ' ') why++;
         sbuf o = {0};
         sb_f(&o, "{\"seq\":");
@@ -946,7 +1153,7 @@ static void on_reload(srv_t *s, const char *seq, jv *args) {
          "\"structure\":{\"added\":[],\"removed\":[],\"changed\":[]},\"migrated\":0,"
          "\"cancelled\":[],\"applied\":true,\"unbound\":[],\"reimported\":[],"
          "\"breaks_cleared\":%s,\"image\":",
-         (unsigned long long)old, (unsigned long long)pssvm_generation(s->e),
+         (unsigned long long)old, (unsigned long long)zbrt_generation(s->e),
          s->stub ? "true" : "false");
     sb_str(&b, p);
     sb_f(&b, "}");
@@ -992,7 +1199,7 @@ static void handle(srv_t *s, const char *line) {
             s->run_seq = seq;
             seq = NULL;
             s->run_sel = o.b;
-            s->run_pending = 1;           /* answered by pssvm_dpi_serve_done */
+            s->run_pending = 1;           /* answered by zbrt_dpi_serve_done */
         }
     } else if (!strcmp(cmd, "resume")) {
         if (!s->held) {
@@ -1053,9 +1260,9 @@ static int srv_closed(srv_t *s) {
 
 /* Register `e` with the daemon's sim socket (env PSSC_SIM_SOCKET, else the
  * cwd's workspace daemon; not started from here) as `name` ("" =
- * sim-<pid>), top module `top`. The session id, or "" (pssvm_dpi_error(e,
+ * sim-<pid>), top module `top`. The session id, or "" (zbrt_dpi_error(e,
  * NULL)). */
-const char *pssvm_dpi_serve(void *e, const char *name, const char *top) {
+const char *zbrt_dpi_serve(void *e, const char *name, const char *top) {
     g_dpi_err[0] = 0;
     if (g_srv != NULL) {
         if (!g_srv->ended && !srv_closed(g_srv)) return g_srv->session;
@@ -1091,7 +1298,7 @@ const char *pssvm_dpi_serve(void *e, const char *name, const char *top) {
         nanosleep(&nap, NULL);
     }
     srv_t *s = calloc(1, sizeof(*s));
-    s->e = (pssvm_t *)e;
+    s->e = (zbrt_t *)e;
     s->fd = fd;
     s->resume = -1;
     pthread_mutex_init(&s->mu, NULL);
@@ -1130,10 +1337,10 @@ const char *pssvm_dpi_serve(void *e, const char *name, const char *top) {
 }
 
 /* Answer one request, waiting up to `timeout_ms` (< 0: until one comes):
- * 1 answered, 2 a `run` is pending (pssvm_dpi_pending_sel; then
- * pssvm_dpi_serve_done), 0 none, -1 the channel closed or the session
+ * 1 answered, 2 a `run` is pending (zbrt_dpi_pending_sel; then
+ * zbrt_dpi_serve_done), 0 none, -1 the channel closed or the session
  * ended. */
-int pssvm_dpi_poll(void *e, int timeout_ms) {
+int zbrt_dpi_poll(void *e, int timeout_ms) {
     (void)e;
     srv_t *s = g_srv;
     if (s == NULL) return -1;
@@ -1152,13 +1359,13 @@ int pssvm_dpi_poll(void *e, int timeout_ms) {
 }
 
 /* The pending `run`'s selection (`+pssunit` form; "" = every test). */
-const char *pssvm_dpi_pending_sel(void *e) {
+const char *zbrt_dpi_pending_sel(void *e) {
     (void)e;
     return (g_srv && g_srv->run_pending && g_srv->run_sel) ? g_srv->run_sel : "";
 }
 
 /* A test of the pending `run` finished: a `test` event. */
-void pssvm_dpi_serve_test(void *e, const char *name, int passed) {
+void zbrt_dpi_serve_test(void *e, const char *name, int passed) {
     (void)e;
     if (g_srv == NULL) return;
     sbuf b = {0};
@@ -1170,7 +1377,7 @@ void pssvm_dpi_serve_test(void *e, const char *name, int passed) {
 }
 
 /* The pending `run` finished: answer it with the counts. */
-void pssvm_dpi_serve_done(void *e, int n_pass, int n_fail) {
+void zbrt_dpi_serve_done(void *e, int n_pass, int n_fail) {
     (void)e;
     srv_t *s = g_srv;
     if (s == NULL || !s->run_pending) return;
@@ -1184,7 +1391,7 @@ void pssvm_dpi_serve_done(void *e, int n_pass, int n_fail) {
 }
 
 /* The sim time (fs) the events carry from now on. */
-void pssvm_dpi_set_time(void *e, uint64_t t_fs) {
+void zbrt_dpi_set_time(void *e, uint64_t t_fs) {
     (void)e;
     __atomic_store_n(&g_now_fs, t_fs, __ATOMIC_RELAXED);
 }
@@ -1193,10 +1400,10 @@ void pssvm_dpi_set_time(void *e, uint64_t t_fs) {
  * `held` event {why}, answer requests here until a `resume` {rerun}; then a
  * `resumed` event. 1: run the failed test again, 0: go on, -1: no daemon,
  * or the session ended. */
-int pssvm_dpi_dbg_wait(void *e, const char *why) {
+int zbrt_dpi_dbg_wait(void *e, const char *why) {
     srv_t *s = g_srv;
     if (s == NULL || s->ended || srv_closed(s)) {
-        if (!*pssvm_dpi_serve(e, "", "")) return -1;
+        if (!*zbrt_dpi_serve(e, "", "")) return -1;
         s = g_srv;
     }
     s->resume = -1;
@@ -1226,16 +1433,16 @@ int pssvm_dpi_dbg_wait(void *e, const char *why) {
     return rerun ? 1 : 0;
 }
 
-/* pssvm_run for SV: a STOP (a debugger's breakpoint, step, pause) goes to
+/* zbrt_run for SV: a STOP (a debugger's breakpoint, step, pause) goes to
  * the attached debug stub, which blocks it until the debugger resumes; then
- * the run goes on. Never returns PSSVM_STOP; a debugger's `terminate` ends
- * the call with PSSVM_ERROR. */
-int pssvm_dpi_run(void *h) {
+ * the run goes on. Never returns ZBRT_STOP; a debugger's `terminate` ends
+ * the call with ZBRT_ERROR. */
+int zbrt_dpi_run(void *h) {
     for (;;) {
-        int st = pssvm_run((pssvm_call_t *)h);
-        if (st != PSSVM_STOP) return st;
+        int st = zbrt_run((zbrt_call_t *)h);
+        if (st != ZBRT_STOP) return st;
         srv_t *s = g_srv;
-        pssvm_stub_t *stub = NULL;
+        zbrt_stub_t *stub = NULL;
         if (s != NULL) {
             pthread_mutex_lock(&s->mu);
             stub = s->stub;
@@ -1243,17 +1450,17 @@ int pssvm_dpi_run(void *h) {
             pthread_mutex_unlock(&s->mu);
         }
         if (stub == NULL) {
-            pssvm_dbg_resume((pssvm_call_t *)h, PSSVM_RESUME);
+            zbrt_dbg_resume((zbrt_call_t *)h, ZBRT_RESUME);
             continue;
         }
-        int term = pssvm_stub_on_stop(stub, (pssvm_call_t *)h);
+        int term = zbrt_stub_on_stop(stub, (zbrt_call_t *)h);
         pthread_mutex_lock(&s->mu);
         s->in_stop--;
         pthread_cond_broadcast(&s->cv);
         pthread_mutex_unlock(&s->mu);
         if (term) {
             dpi_err("terminated by the debugger");
-            return PSSVM_ERROR;
+            return ZBRT_ERROR;
         }
     }
 }

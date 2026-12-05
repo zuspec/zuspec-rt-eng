@@ -36,7 +36,10 @@ int zbc_drain_until(zsp_timebase_t *tb, zbc_image_t *img, zbc_result_t *out,
                     zbc_yield_t *y) {
     uint32_t stuck = 0;
     for (;;) {
+        if (y && y->state == ZBC_YIELD_PENDING && y->post && y->post(y->post_ctx, y))
+            continue;   /* recorded (A10b1): the other ready threads go on */
         if (y && (y->state == ZBC_YIELD_PENDING || y->state == ZBC_YIELD_STOP)) return 1;
+        if (tb->ready_head == NULL && y && y->n_out) return 1;   /* the host answers */
         if (tb->ready_head == NULL) {
             int a = advance(tb, y, out);
             if (a == 0) break;
@@ -44,6 +47,9 @@ int zbc_drain_until(zsp_timebase_t *tb, zbc_image_t *img, zbc_result_t *out,
             continue;
         }
         if (stuck > (uint32_t)tb->active) {
+            /* only spinning threads, and requests out: an answer may free
+             * them, so the host answers before time moves (A10b2) */
+            if (y && y->n_out) return 1;
             int a = advance(tb, y, out);
             if (a == 2) return 1;
             if (a == 0) {
@@ -66,6 +72,7 @@ int zbc_drain_until(zsp_timebase_t *tb, zbc_image_t *img, zbc_result_t *out,
         *img->spin_stuck = 0;
         zsp_timebase_run(tb);
         stuck = *img->spin_stuck ? stuck + 1 : 0;
+        if (!stuck && img->progress) (*img->progress)++;
     }
     return 0;
 }
@@ -103,16 +110,30 @@ static int act_reads_list(const zbc_image_t *img) {
     return 0;
 }
 
-/* A node of img's activations claims addresses (actnode addr0, F7.3d): the
- * run's ledger keeps live and permanent claims apart and places contiguous
- * ones first-fit, and the C engine has neither yet (M14), so it is refused
- * rather than run with claims that may overlap. */
+/* A node of img's activations carries address claims on buffer objects
+ * (actnode addr0 carry lists, bug 29), which the C engine does not run yet.
+ * Refused rather than run with claims that may overlap; transparent claims
+ * (zbc_interp.c act_apart, A9b1) and contiguous ones (act_addr_place, A9b2)
+ * run. */
 static int act_claims_addrs(const zbc_image_t *img) {
     const zbc_acttab *t = img->acttab;
     if (!t) return 0;
     for (uint32_t i = 0; i < t->n_nodes; i++) {
         uint32_t a = img->actnodes[i].addr0;
-        if (a && a < t->n_u32 && img->actlist[a]) return 1;
+        if (!a || a >= t->n_u32) continue;
+        uint32_t n = img->actlist[a], j = a + 1 + 4 * n;
+        if (j >= t->n_u32) return 1;                    /* runs past the list */
+        /* the contiguous claims: index, alignment, $addr, k, k pairs */
+        uint32_t m = img->actlist[j++];
+        for (uint32_t c = 0; c < m; c++) {
+            if (j + 3 >= t->n_u32) return 1;
+            j += 4 + 2 * img->actlist[j + 3];
+        }
+        if (j > t->n_u32) return 1;
+        /* then carry, flow-carry and carry-bind counts */
+        if (j < t->n_u32 && img->actlist[j]) return 1;
+        if (j + 1 < t->n_u32 && img->actlist[j + 1]) return 1;
+        if (j + 2 < t->n_u32 && img->actlist[j + 2]) return 1;
     }
     return 0;
 }
@@ -142,7 +163,7 @@ static uint32_t act_skip_infer_groups(const zbc_image_t *img, uint32_t i, uint32
  * inferred (sinfer0's second block, M9a6b). Unlike an inferred buffer
  * producer or state writer, which pyvm adds only when the solve needs one
  * (the C engine then fails that solve, saying inference is what it lacks,
- * pssvm_host.c err_infer), an unpaired stream always needs its partner, and
+ * zbrt_host.c err_infer), an unpaired stream always needs its partner, and
  * without it the run would end with the sender's output unconsumed and no
  * error. The C engine runs no inferred node until M14, so it refuses.
  * Since scenario-shapes G4d such a partner is a shape's: the first word of
@@ -218,10 +239,11 @@ int zbc_image_check(const zbc_image_t *img, const zbc_host_t *host, int *halted_
      * (P1-D6); so is one whose activation nodes run in an instance other than
      * instance 0 but that has no ACT section to say which (frames carry
      * their instance from it, P4.10c4). The tree's run_start/run_end
-     * coroutines (ZBC_COMP_F_RUN_HOOKS) are not run here yet: refused rather
-     * than skipped. */
+     * coroutines (ZBC_COMP_F_RUN_HOOKS: init_coro+1 and +2) must exist. */
     if (((img->hdr->flags & ZBC_HDR_COMP_INIT) && img->comp == NULL)
-            || (img->comp && (img->comp->flags & ZBC_COMP_F_RUN_HOOKS))
+            || (img->comp && (img->comp->flags & ZBC_COMP_F_RUN_HOOKS)
+                && (img->comp->init_coro == 0xFFFFFFFFu
+                    || img->comp->init_coro + 2u >= img->coro_count))
             || (img->comp && (img->comp->flags & ZBC_COMP_F_NODE_INST) && !img->acttab)
             || (img->comp && img->comp->init_coro != 0xFFFFFFFFu
                 && img->comp->init_coro >= img->coro_count)) {
@@ -257,9 +279,10 @@ int zbc_image_check(const zbc_image_t *img, const zbc_host_t *host, int *halted_
                 || ((op == ZBC_OP_LD_COMP || op == ZBC_OP_ST_COMP) && img->comp == NULL)
                 /* join_select / join_branch (F8 M8b1): the Python engine's alone until M14. */
                 || (op == ZBC_OP_JOIN && (img->code[i].flags & ZBC_F_SUBSET))
-                /* A CALL into another instance (pss_top, an executor handle): the
-                   Python engine's alone. */
-                || (op == ZBC_OP_CALL && (img->code[i].flags & ZBC_F_AT))
+                /* A CALL into another instance (pss_top, an executor handle, A9a)
+                   names one the tree has. */
+                || (op == ZBC_OP_CALL && (img->code[i].flags & ZBC_F_AT)
+                    && (img->comp == NULL || img->code[i].imm >= img->comp->n_inst))
                 /* Platform memory (B-D6): only a host with mem_access answers it. */
                 || (op == ZBC_OP_IMPORT && (host == NULL || (host->mem_access == NULL && host->yield == NULL))
                     && img->code[i].arg0 >= ZBC_BUILTIN_MEM_FIRST
@@ -285,6 +308,26 @@ int zbc_image_check(const zbc_image_t *img, const zbc_host_t *host, int *halted_
         return ZBC_ERR_UNSUPPORTED_OP;
     }
     return ZBC_OK;
+}
+
+/* pyvm vm.py `_is_action_entry`: an ENTRY row says; a coroutine no row
+ * names is a root action. */
+static int entry_is_action(const zbc_image_t *img, uint32_t coro) {
+    for (uint32_t i = 0; i < img->entry_count; i++)
+        if (img->entries[i].coro == coro) return img->entries[i].kind == ZBC_ENTRY_ACTION;
+    return 1;
+}
+
+/* Run component-tree coroutine $run_start or $run_end to completion in
+ * instance 0, as construction does (pyvm vm.py `_run_hook`). */
+static int run_hook(zsp_timebase_t *tb, zbc_image_t *img, uint32_t coro,
+                    zbc_result_t *out, uint64_t *spawn_budget, zbc_host_t *host) {
+    zsp_timebase_thread_create(
+        tb, &zbc_interp_task, ZSP_THREAD_FLAGS_NONE,
+        img, (int)coro, out, (zbc_obj_t *)0, (uint32_t)0,
+        spawn_budget, host, (uint64_t)0, (const uint64_t *)0, (uint32_t)0, out, (uint32_t)0, ZBC_FRAME_ROOT);
+    zbc_drain(tb, img, out);
+    return out->status;
 }
 
 int zbc_run(const void *data, size_t size,
@@ -343,6 +386,17 @@ int zbc_run(const void *data, size_t size,
         }
     }
 
+    /* A root action runs between the tree's exec run_start and run_end
+     * blocks (ZBC_COMP_F_RUN_HOOKS), as pyvm vm.py `_drain`. */
+    int hooks = img.comp && (img.comp->flags & ZBC_COMP_F_RUN_HOOKS)
+        && entry_is_action(&img, img.entry_coro);
+    if (hooks && run_hook(tb, &img, img.comp->init_coro + 1u, out, &spawn_budget, host) != ZBC_OK) {
+        out->now = zsp_timebase_current_ticks(tb);
+        zsp_timebase_destroy(tb);
+        free(img.cobj);
+        return out->status;
+    }
+
     /* The entry coroutine runs as an interpreted coroutine; it writes back into
      * `out` at RET (or on an unsupported op) and mutates `fields` in place. */
     /* Root frame's seed stream is the run seed (0, matching the oracle's
@@ -354,6 +408,12 @@ int zbc_run(const void *data, size_t size,
         (uint64_t)0, (const uint64_t *)0, (uint32_t)0, out, (uint32_t)0, ZBC_FRAME_ROOT);
 
     zbc_drain(tb, &img, out);
+    if (hooks && out->status == ZBC_OK) {
+        /* The hook's RET writes `out`: keep the entry's result. */
+        uint64_t retval = out->retval;
+        if (run_hook(tb, &img, img.comp->init_coro + 2u, out, &spawn_budget, host) == ZBC_OK)
+            out->retval = retval;
+    }
 
     out->now = zsp_timebase_current_ticks(tb);
     zbc_files_close_all();

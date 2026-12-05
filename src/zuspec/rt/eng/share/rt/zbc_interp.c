@@ -17,6 +17,7 @@
 #include "zbc_ops.h"
 #include "zbc_solver.h"
 #include "zbc_rng.h"
+#include "zbrt_json.h"
 
 /* Determinism substrate (mirrors be.bc.determinism exactly; do not change without
  * an abi/determinism version bump). uint64_t arithmetic wraps mod 2^64, matching
@@ -72,6 +73,11 @@ typedef struct interp_locals_s {
     int                invoke_yield;   /* that INVOKE's caller yields once on return */
     int                call_ret_reg;   /* register to receive the callee's rval (-1 = none) */
     int                sync_call;      /* a CALL's callee is running on this C stack */
+    /* A10b1: the host's answer to this frame's request (zbc_frame_answer),
+     * kept here until the frame's IMPORT / bound CALL runs again. */
+    int                ans_ready;
+    uint64_t           ans_value;
+    uint64_t           ans_values[ZBC_CALL_MAX_ARGS];
     /* Fork/join concurrency (SPAWN/JOIN). A spawned child carries a link back to
      * its parent so it can decrement the parent's pending count on completion. */
     zsp_thread_t          *self_thread;      /* this coroutine's own scheduler thread */
@@ -128,6 +134,10 @@ typedef struct interp_locals_s {
     /* P4.5b2: an error stopped here (1; status/op kept), or already shown (2). */
     int                    dbg_err;
     int                    dbg_err_status, dbg_err_op;
+    /* A10c1: this frame's stimulus id (pyvm Frame.stim; "" none) and
+     * whether it is an action run, in the host's in-flight list. */
+    char                   stim[ZBC_STIM_MAX];
+    int                    action;
     /* The register and local files, sized for the coroutine (verify_coro). */
     uint32_t           nregs, nlocals;
     uint64_t          *regs;
@@ -203,7 +213,7 @@ static void ev_message(interp_locals_t *L, int sev, uint64_t lvl, const char *tx
 }
 
 /* `access` of the memory builtin at L's pc, once it is answered; the REG
- * table names the register (root instance only, as pssvm_host does). */
+ * table names the register (root instance only, as zbrt_host does). */
 static void ev_access(interp_locals_t *L, int is_write, uint32_t nbytes,
                       uint64_t addr, uint64_t data) {
     zbc_ev_sink_t *s = L->host->events;
@@ -577,6 +587,22 @@ static void dbg_fill(const zbc_dbg_t *d, const interp_locals_t *L, zbc_dbg_frame
     o->thread = t;
 }
 
+/* A10b1: the host answers the request of `frame` (zbc_yield_t.frame): its
+ * IMPORT / bound CALL takes `value` (and `values`, a struct's leaves) when
+ * it runs again. The host reschedules the frame's thread itself. */
+/* A10c2: the stimulus id of the action run `frame` (a yield's) belongs to,
+ * or "" (frames not named). */
+const char *zbc_frame_stim(const void *frame) {
+    return frame ? ((const interp_locals_t *)frame)->stim : "";
+}
+
+void zbc_frame_answer(const void *frame, uint64_t value, const uint64_t *values, uint32_t n) {
+    interp_locals_t *L = (interp_locals_t *)frame;
+    L->ans_value = value;
+    for (uint32_t i = 0; i < n && i < ZBC_CALL_MAX_ARGS; i++) L->ans_values[i] = values[i];
+    L->ans_ready = 1;
+}
+
 uint32_t zbc_dbg_thread_id(const zbc_dbg_t *d, const void *thread) {
     if (d == NULL) return 0;
     for (const interp_locals_t *L = (const interp_locals_t *)d->frames; L; L = L->dbg_next)
@@ -665,6 +691,19 @@ typedef struct zbc_actrun_s {
      * held_by and released in one list). */
     struct act_claim_s { uint32_t pid, node, site, iid, lock, at, held; } *cl;
     uint32_t  n_cl, cap_cl;
+    /* pyvm address ledger (A9b1): per transparent address claim an entry,
+     * live (held: pyvm addr_live, in claim order) or released (pyvm
+     * addr_released, the latest per (space, node, site, addr, size), in
+     * release order after the live ones). apart: the solve's added blob
+     * keeping its claims out of them (pyvm apart_blob), or NULL. */
+    struct act_addr_s { uint32_t sp, node, site, at; uint8_t held, perm; uint64_t addr, size, oid; } *ad;
+    uint32_t  n_ad, cap_ad;
+    /* the image's MEMMAP (pyvm set_regions), parsed at the first contiguous
+     * claim (A9b2): mm_state 0 not yet, 1 parsed, -1 none */
+    jv        mm;
+    int       mm_state;
+    void     *apart;
+    size_t    apart_size;
     /* pyvm ActivationTable.par and Activation.footprint (P4.10e2): per
      * scope, a parallel's branches (scope id, or a site | high bit, as
      * act_below_on_chain), the pools two of them lock (shared), and the
@@ -678,6 +717,10 @@ typedef struct zbc_actrun_s {
      * resource attributes (actvar flag 16) a solve chose and holds, and
      * those a claim has fixed. */
     struct act_slots_s { uint32_t *s; uint32_t n, cap; } attr_held, attr_claimed;
+    /* A10c1: per node, its traversals so far (pyvm Activation.visits), and
+     * the root frame's stimulus id (Activation.stim). */
+    uint32_t *visits;
+    char      stim[ZBC_STIM_MAX];
 } zbc_actrun_t;
 
 static int act_slots_has(const struct act_slots_s *x, uint32_t slot) {
@@ -711,7 +754,7 @@ static zbc_actrun_t *actrun_new(const zbc_image_t *img, const zbc_act *a) {
         if (c->n_vars && c->var0 + c->n_vars > vhi) vhi = c->var0 + c->n_vars;
     }
     uint32_t ncon = chi > clo ? chi - clo : 0, nvar = vhi > vlo ? vhi - vlo : 0;
-    size_t sz = sizeof(zbc_actrun_t) + 8u * (size_t)nvar + 4u * (2u * (size_t)nn + nc)
+    size_t sz = sizeof(zbc_actrun_t) + 8u * (size_t)nvar + 4u * (3u * (size_t)nn + nc)
         + 3u * nn + ns + nc + a->n_cones + ncon + nvar;
     zbc_actrun_t *r = (zbc_actrun_t *)calloc(1, sz);
     if (!r) return NULL;
@@ -720,6 +763,7 @@ static zbc_actrun_t *actrun_new(const zbc_image_t *img, const zbc_act *a) {
     r->by_site = (uint32_t *)p;    p += 4u * (size_t)nn;
     r->entered_at = (uint32_t *)p; p += 4u * (size_t)nc;
     r->site_of = (uint32_t *)p;    p += 4u * (size_t)nn;
+    r->visits = (uint32_t *)p;     p += 4u * (size_t)nn;
     r->wit_taken = p; p += nn;
     r->wit_free = p;  p += nvar;
     r->committed = p; p += nn;
@@ -738,13 +782,175 @@ static zbc_actrun_t *actrun_new(const zbc_image_t *img, const zbc_act *a) {
     return r;
 }
 
+/* A10c1: stimulus ids (pyvm vm.py `_stim_id`, `_action`, `_action_end`). */
+void zbc_stims_clear(zbc_stims_t *s) {
+    if (!s) return;
+    free(s->cnt);
+    free(s->live);
+    free(s->own);
+    memset(s, 0, sizeof(*s));
+}
+
+/* A11b2: a claim joins the owner log, live; its id (0: none kept). */
+static uint64_t stim_own_add(zbc_stims_t *s, const char *stim, const char *type,
+                             const char *space, uint64_t addr, uint64_t size) {
+    if (!s) return 0;
+    if (s->n_own == s->cap_own) {
+        uint32_t cap = s->cap_own ? 2 * s->cap_own : 16;
+        void *n = realloc(s->own, cap * sizeof(*s->own));
+        if (!n) return 0;
+        s->own = n;
+        s->cap_own = cap;
+    }
+    struct zbc_stim_own_s *o = &s->own[s->n_own++];
+    snprintf(o->stim, sizeof(o->stim), "%s", stim ? stim : "");
+    snprintf(o->type, sizeof(o->type), "%s", type ? type : "");
+    snprintf(o->space, sizeof(o->space), "%s", space ? space : "");
+    o->addr = addr; o->size = size; o->live = 1; o->id = ++s->own_seq;
+    return o->id;
+}
+
+/* A11b2: claim `id` is released: moved last (release order), the oldest
+ * released ones dropped beyond ZBC_OWN_KEEP. */
+static void stim_own_release(zbc_stims_t *s, uint64_t id) {
+    if (!s || !id) return;
+    uint32_t i = 0, nrel = 0;
+    while (i < s->n_own && !(s->own[i].live && s->own[i].id == id)) i++;
+    if (i == s->n_own) return;
+    struct zbc_stim_own_s o = s->own[i];
+    memmove(s->own + i, s->own + i + 1, (s->n_own - i - 1) * sizeof(o));
+    o.live = 0;
+    s->own[s->n_own - 1] = o;
+    for (uint32_t k = 0; k < s->n_own; k++) nrel += !s->own[k].live;
+    while (nrel > ZBC_OWN_KEEP) {
+        for (i = 0; s->own[i].live; i++) ;
+        memmove(s->own + i, s->own + i + 1, (s->n_own - i - 1) * sizeof(o));
+        s->n_own--;
+        nrel--;
+    }
+}
+
+uint32_t zbc_stims_owners(const zbc_stims_t *s, uint64_t addr, uint64_t size,
+                          const struct zbc_stim_own_s **out, uint32_t cap) {
+    uint32_t n = 0;
+    if (!s) return 0;
+    for (int live = 1; live >= 0; live--)
+        for (uint32_t i = s->n_own; i-- > 0;) {
+            const struct zbc_stim_own_s *o = &s->own[i];
+            if (o->live != live || !(o->addr < addr + size && addr < o->addr + o->size))
+                continue;
+            if (n < cap && out) out[n] = o;
+            n++;
+        }
+    return n;
+}
+
+/* The next id of `name` (its last `::`/`.` part) under prefix: key#k. */
+static void stim_id(zbc_stims_t *s, const char *name, const char *prefix,
+                    char *out) {
+    const char *sh = name ? name : "";
+    for (const char *q = sh; *q; q++)
+        if (*q == '.' || (*q == ':' && q[1] == ':')) sh = q + (*q == '.' ? 1 : 2);
+    char key[ZBC_STIM_MAX];
+    snprintf(key, sizeof(key), prefix && *prefix ? "%s.%s" : "%s%s",
+             prefix ? prefix : "", sh);
+    uint32_t i = 0;
+    while (i < s->n_cnt && strcmp(s->cnt[i].key, key) != 0) i++;
+    if (i == s->n_cnt) {
+        if (s->n_cnt == s->cap_cnt) {
+            uint32_t cap = s->cap_cnt ? 2 * s->cap_cnt : 16;
+            void *n = realloc(s->cnt, cap * sizeof(*s->cnt));
+            if (!n) { snprintf(out, ZBC_STIM_MAX, "%s#0", key); return; }
+            s->cnt = n;
+            s->cap_cnt = cap;
+        }
+        memcpy(s->cnt[i].key, key, sizeof(key));
+        s->cnt[i].k = 0;
+        s->n_cnt++;
+    }
+    snprintf(out, ZBC_STIM_MAX, "%s#%u", key, s->cnt[i].k++);
+}
+
+static void stim_live_add(zbc_stims_t *s, const interp_locals_t *L) {
+    if (s->n_live == s->cap_live) {
+        uint32_t cap = s->cap_live ? 2 * s->cap_live : 16;
+        void *n = realloc(s->live, cap * sizeof(*s->live));
+        if (!n) return;
+        s->live = n;
+        s->cap_live = cap;
+    }
+    memcpy(s->live[s->n_live].stim, L->stim, sizeof(L->stim));
+    {   /* its action type, as pyvm's flight `type` (coro name) */
+        const char *nm = zbc_image_str(L->img, L->coro->name);
+        snprintf(s->live[s->n_live].type, ZBC_STIM_MAX, "%s", nm ? nm : "");
+    }
+    s->live[s->n_live].host = L->host;
+    s->live[s->n_live].frame = L;
+    s->n_live++;
+}
+
+void zbc_stims_drop(zbc_stims_t *s, const void *host) {
+    if (!s) return;
+    uint32_t j = 0;
+    for (uint32_t i = 0; i < s->n_live; i++)
+        if (s->live[i].host != host) s->live[j++] = s->live[i];
+    s->n_live = j;
+}
+
+/* Frame L's id and action flag, as pyvm names it: a run's root frame by
+ * its coroutine (an action if it runs an activation or an action entry), a
+ * traversal of an activation node <activation id>.<node path>#<visit>,
+ * anything else inherits its parent's (P). */
+static void frame_stim(interp_locals_t *L, const interp_locals_t *P, int is_root) {
+    zbc_stims_t *s = L->host ? L->host->stims : NULL;
+    L->stim[0] = 0;
+    L->action = 0;
+    if (!s) return;
+    if (is_root) {
+        uint32_t coro = (uint32_t)(L->coro - L->img->coros);
+        int entry = 0, act_entry = 0;
+        for (uint32_t i = 0; i < L->img->entry_count; i++)
+            if (L->img->entries[i].coro == coro) {
+                entry = 1;
+                act_entry = L->img->entries[i].kind == ZBC_ENTRY_ACTION;
+                break;
+            }
+        if (!entry && !L->act) return;   /* a hook or construction: unnamed */
+        stim_id(s, zbc_image_str(L->img, L->coro->name), "", L->stim);
+        if (L->ar) memcpy(L->ar->stim, L->stim, sizeof(L->stim));
+        L->action = L->act != NULL || act_entry;
+    } else if (L->is_node && L->ar && L->act && L->node != ACT_NONE) {
+        const zbc_actnode *nd = zbc_act_node(L->img, L->act, L->node);
+        uint32_t k = L->ar->visits[L->node]++;
+        snprintf(L->stim, sizeof(L->stim), "%s.%s#%u", L->ar->stim,
+                 nd ? zbc_image_act_str(L->img, nd->path) : "?", k);
+        L->action = 1;
+    } else if (P) {
+        memcpy(L->stim, P->stim, sizeof(L->stim));
+    }
+    if (L->action) stim_live_add(s, L);
+}
+
+static void frame_stim_end(interp_locals_t *L) {
+    zbc_stims_t *s = L->host ? L->host->stims : NULL;
+    if (!L->action || !s) return;
+    L->action = 0;
+    for (uint32_t i = 0; i < s->n_live; i++)
+        if (s->live[i].frame == L) {
+            memmove(s->live + i, s->live + i + 1, (s->n_live - i - 1) * sizeof(*s->live));
+            s->n_live--;
+            break;
+        }
+}
+
 static void actrun_release(zbc_actrun_t *r) {
     if (r && --r->refs == 0) {
         for (uint32_t i = 0; i < r->n_par; i++) {
             free(r->par[i].key); free(r->par[i].shared); free(r->par[i].fp);
         }
         free(r->par);
-        free(r->bobj); free(r->bval); free(r->cl);
+        free(r->bobj); free(r->bval); free(r->cl); free(r->ad);
+        if (r->mm_state > 0) jfree(&r->mm);
         free(r->attr_held.s); free(r->attr_claimed.s); free(r);
     }
 }
@@ -1140,8 +1346,9 @@ static int entry_pin(const interp_locals_t *L, uint32_t slot, uint64_t *out) {
 static int act_pin(const interp_locals_t *L, const zbc_actvar *v, uint32_t node,
                    int probe, uint64_t *out) {
     const zbc_actrun_t *r = L->ar;
-    /* The root node's fields an exported action's caller passed (F2.3b). */
-    if (v->node == 0 && (v->flags & 2u) && v->busy_pool == ACT_NONE
+    /* The fields an exported action's caller passed (F2.3b) or a host
+     * overrode, a sub-action's too (pyvm Activation.bounds, by slot). */
+    if ((v->flags & 2u) && v->busy_pool == ACT_NONE
             && entry_pin(L, v->slot, out))
         return 1;
     if (v->busy_pool != ACT_NONE) {
@@ -1410,6 +1617,7 @@ static int act_attempt(interp_locals_t *L, uint32_t ci, const uint8_t *en,
     uint32_t nv = cone->n_vars, nc = cone->n_cons, nadd = 0;
     for (uint32_t i = 0; i < nc; i++)
         if (en[i]) adds[nadd++] = zbc_act_blob(img, zbc_act_con(img, cone->con0 + i)->blob_off);
+    if (r->apart) adds[nadd++] = r->apart;
     int sr = zbc_solver_cone(zbc_act_blob(img, cone->base_off), adds, nadd,
                              pin_var, pin_val, npin, seed, vals, nv);
     if (sr != ZBC_SOLVER_OK) return sr;
@@ -1540,7 +1748,7 @@ static int act_pick(interp_locals_t *L, uint32_t ci, const uint8_t *en,
     }
     rc = ZBC_ERR_SOLVE_UNSAT;   /* no object output so far satisfies the input */
     /* ... where pyvm would infer a producer (M9a3), which this engine does
-     * not run until M14: say so (pssvm_host.c). */
+     * not run until M14: say so (zbrt_host.c). */
     if (pk->n_infer && L->host && L->host->yield) L->host->yield->err_infer = 1;
 out:
     free(pools); free(perm);
@@ -1709,6 +1917,228 @@ static void ev_solve_op(interp_locals_t *L, uint32_t pid, uint64_t seed,
     zbc_ev_end(s);
 }
 
+/* dv-solve's problem builder, for the apart blob (as ZBC_DVS in
+ * zbc_solver.c: resolved from the loaded libdv_solve). */
+#define ZBC_DVB __attribute__((weak))
+ZBC_DVB extern void    *dvs_builder_create(uint32_t block_size, void *alloc);
+ZBC_DVB extern void     dvs_builder_destroy(void *b);
+ZBC_DVB extern uint32_t dvs_builder_add_constraint(void *b, uint32_t root);
+ZBC_DVB extern uint32_t dvs_builder_expr_const(void *b, int64_t value, uint8_t is_signed);
+ZBC_DVB extern uint32_t dvs_builder_expr_var(void *b, uint32_t var_id);
+ZBC_DVB extern uint32_t dvs_builder_expr_binary(void *b, int op, uint32_t lhs, uint32_t rhs);
+ZBC_DVB extern void    *dvs_builder_finalize(void *b, size_t *size);
+enum { ACT_DVS_ADD = 0, ACT_DVS_GTE = 15, ACT_DVS_OR = 17 };   /* dvs_binop_t */
+
+/* The address quads of node `n` (actnode addr0, F7.3d: n, then n of
+ * (space string, addr slot | ACT_NONE = contiguous, size slot, permanent
+ * slot | ACT_NONE)), or NULL if it claims no address. */
+static const uint32_t *act_addr_quads(const zbc_image_t *img, const zbc_actnode *n) {
+    if (!n->addr0 || n->addr0 >= img->acttab->n_u32 || !img->actlist[n->addr0]) return NULL;
+    return &img->actlist[n->addr0];
+}
+
+static void act_apart_free(zbc_actrun_t *r) {
+    free(r->apart);             /* a builder without an allocator mallocs it */
+    r->apart = NULL;
+}
+
+/* pyvm Activation._apart + ActivationTable.apart_blob: for each transparent
+ * address claim of `node`, keep its interval out of each live ledger entry
+ * of its space and each released one made through a branch concurrent with
+ * the node's: `addr >= hi || lo >= addr + size`, in one blob added to the
+ * solve (r->apart; NULL when there is none). Its variables are the cone's
+ * by index, undeclared: dv-solve types them from the base problem. */
+static int act_apart(interp_locals_t *L, uint32_t ci, uint32_t node) {
+    const zbc_image_t *img = L->img;
+    zbc_actrun_t *r = L->ar;
+    act_apart_free(r);
+    const uint32_t *q = act_addr_quads(img, zbc_act_node(img, L->act, node));
+    if (!q || !r->n_ad) return ZBC_OK;
+    if (!dvs_builder_create || !dvs_builder_finalize) return ZBC_ERR_SOLVE_FAIL;
+    const zbc_actcone *cone = zbc_act_cone(img, L->act, ci);
+    uint32_t site = r->by_site[node], n = 0;
+    void *b = dvs_builder_create(0, NULL);
+    if (!b) return ZBC_ERR_SOLVE_FAIL;
+    for (uint32_t c = 0; c < q[0]; c++) {
+        const uint32_t *e = q + 1 + 4 * c;
+        if (e[1] == ACT_NONE) continue;              /* contiguous: placed after */
+        uint32_t va = act_cone_slot(img, cone, e[1]), vs = act_cone_slot(img, cone, e[2]);
+        if (va == ACT_NONE || (vs == ACT_NONE && e[2] >= L->obj->n)) continue;
+        for (int pass = 0; pass < 2; pass++)
+            for (uint32_t k = 0; k < r->n_ad; k++) {
+                const struct act_addr_s *h = &r->ad[k];
+                if (h->sp != e[0] || h->held != !pass) continue;
+                if (pass && (h->node == node
+                             || !act_concurrent_since(img, L->act, r, site, h->site, h->at)))
+                    continue;
+                uint32_t sz = vs != ACT_NONE ? dvs_builder_expr_var(b, vs)
+                    : dvs_builder_expr_const(b, (int64_t)L->obj->slots[e[2]], 0);
+                uint32_t x = dvs_builder_expr_binary(b, ACT_DVS_OR,
+                    dvs_builder_expr_binary(b, ACT_DVS_GTE, dvs_builder_expr_var(b, va),
+                                            dvs_builder_expr_const(b, (int64_t)(h->addr + h->size), 0)),
+                    dvs_builder_expr_binary(b, ACT_DVS_GTE,
+                                            dvs_builder_expr_const(b, (int64_t)h->addr, 0),
+                                            dvs_builder_expr_binary(b, ACT_DVS_ADD,
+                                                dvs_builder_expr_var(b, va), sz)));
+                dvs_builder_add_constraint(b, x);
+                n++;
+            }
+    }
+    if (n) r->apart = dvs_builder_finalize(b, &r->apart_size);
+    dvs_builder_destroy(b);
+    return !n || r->apart ? ZBC_OK : ZBC_ERR_SOLVE_FAIL;
+}
+
+/* The image's memory map (pyvm ActivationTable.set_regions), parsed once
+ * per run; NULL when the image has none. */
+static jv *act_memmap(const zbc_image_t *img, zbc_actrun_t *r) {
+    if (!r->mm_state) {
+        const zbc_section *sec = zbc_find_section(img, ZBC_SEC_MEMMAP);
+        const char *doc = sec && sec->size >= sizeof(zbc_memmap)
+            ? zbc_image_str(img, ((const zbc_memmap *)(img->data + sec->offset))->doc) : NULL;
+        r->mm_state = doc && !jparse(&doc, &r->mm, 0) ? 1 : -1;
+    }
+    return r->mm_state > 0 ? &r->mm : NULL;
+}
+
+static int act_busy_cmp(const void *a, const void *b) {
+    const uint64_t *x = a, *y = b;
+    return x[0] != y[0] ? (x[0] < y[0] ? -1 : 1) : x[1] != y[1] ? (x[1] < y[1] ? -1 : 1) : 0;
+}
+
+/* pyvm Activation._addr_place: first fit of a contiguous claim of `size`
+ * bytes aligned to `align` in an allocatable region of space `sp` whose
+ * trait (k pairs at tr: trait field string, slot) it matches, around the
+ * ledger's intervals (pyvm _addr_busy: every live entry of the space, and
+ * released ones of other nodes made through a branch concurrent with
+ * `node`'s). ZBC_ERR_RUNTIME if none fits (pyvm: "no room in address
+ * space"). */
+static int act_addr_place(interp_locals_t *L, uint32_t node, uint32_t sp, uint64_t size,
+                          uint64_t align, const uint32_t *tr, uint32_t k, uint64_t *out) {
+    const zbc_image_t *img = L->img;
+    zbc_actrun_t *r = L->ar;
+    uint32_t site = r->by_site[node], nb = 0;
+    if (!align) align = 1;
+    uint64_t *busy = malloc((r->n_ad + 1) * 2 * sizeof(uint64_t));
+    if (!busy) return ZBC_ERR_SOLVE_FAIL;
+    for (uint32_t j = 0; j < r->n_ad; j++) {
+        const struct act_addr_s *h = &r->ad[j];
+        if (h->sp != sp) continue;
+        if (!h->held && (h->node == node
+                         || !act_concurrent_since(img, L->act, r, site, h->site, h->at))) continue;
+        busy[2 * nb] = h->addr; busy[2 * nb + 1] = h->addr + h->size; nb++;
+    }
+    qsort(busy, nb, 2 * sizeof(uint64_t), act_busy_cmp);
+    jv *mm = act_memmap(img, r), *spaces = jget(mm, "spaces"), *regs = jget(mm, "regions");
+    const char *spn = zbc_image_act_str(img, sp);
+    int rc = ZBC_ERR_RUNTIME;
+    for (int g = 0; regs && regs->t == J_ARR && spaces && spaces->t == J_ARR && spn && g < regs->n; g++) {
+        jv *rg = &regs->v[g], *al = jget(rg, "allocatable"), *lo = jget(rg, "addr");
+        jv *rs = jget(rg, "size"), *ri = jget(rg, "space"), *rt = jget(rg, "trait");
+        if (!lo || lo->t == J_NULL) lo = jget(rg, "base");
+        if (!al || !((al->t == J_BOOL && al->b) || (al->t == J_INT && al->i))
+                || !jisint(lo) || !jisint(rs) || !jisint(ri) || ri->i < 0 || ri->i >= spaces->n)
+            continue;
+        jv *path = jget(&spaces->v[ri->i], "path");
+        if (!path || path->t != J_STR || strcmp(path->s, spn)) continue;
+        int fits = 1;
+        for (int t = 0; fits && rt && rt->t == J_OBJ && t < rt->n; t++) {
+            jv *v = &rt->v[t];
+            uint32_t c;
+            for (c = 0; c < k; c++) {
+                const char *f = zbc_image_act_str(img, tr[2 * c]);
+                if (f && !strcmp(f, rt->k[t])) break;
+            }
+            if (c == k || tr[2 * c + 1] >= L->obj->n) { fits = 0; break; }
+            uint64_t x = L->obj->slots[tr[2 * c + 1]];
+            if (v->t == J_INT) fits = x == (uint64_t)v->i;
+            else if (v->t == J_BOOL) fits = x == (uint64_t)(v->b != 0);
+            else fits = 0;
+        }
+        if (!fits) continue;
+        uint64_t base = (uint64_t)lo->i, cand = (base + align - 1) / align * align;
+        for (uint32_t b = 0; b < nb; b++)
+            if (busy[2 * b] < cand + size && cand < busy[2 * b + 1])
+                cand = (busy[2 * b + 1] + align - 1) / align * align;
+        if (cand + size <= base + (uint64_t)rs->i) { *out = cand; rc = ZBC_OK; break; }
+    }
+    free(busy);
+    return rc;
+}
+
+/* pyvm Activation._addr_claim: `node`'s solved transparent intervals join
+ * the ledger, live, then its contiguous claims are placed (act_addr_place),
+ * each `$addr` slot written, and join it too. */
+static int act_addr_claim(interp_locals_t *L, uint32_t node) {
+    zbc_actrun_t *r = L->ar;
+    const uint32_t *q = act_addr_quads(L->img, zbc_act_node(L->img, L->act, node));
+    r->clock++;
+    for (int pass = 0; pass < 2; pass++)
+    for (uint32_t c = 0; c < q[0]; c++) {
+        const uint32_t *e = q + 1 + 4 * c;
+        if ((e[1] == ACT_NONE) != pass) continue;
+        if ((e[1] != ACT_NONE && e[1] >= L->obj->n) || e[2] >= L->obj->n
+                || (e[3] != ACT_NONE && e[3] >= L->obj->n)) return ZBC_ERR_OOB_FIELD;
+        uint64_t addr;
+        if (pass) {
+            /* its contiguous entry: index, alignment slot, $addr slot, k, k pairs */
+            const uint32_t *g = q + 1 + 4 * q[0];
+            uint32_t m = *g++, i;
+            for (i = 0; i < m && g[0] != c; i++) g += 4 + 2 * g[3];
+            uint32_t al = i < m ? g[1] : ACT_NONE, at = i < m ? g[2] : ACT_NONE;
+            if ((al != ACT_NONE && al >= L->obj->n) || (at != ACT_NONE && at >= L->obj->n))
+                return ZBC_ERR_OOB_FIELD;
+            int rc = act_addr_place(L, node, e[0], L->obj->slots[e[2]],
+                                    al != ACT_NONE ? L->obj->slots[al] : 1,
+                                    i < m ? g + 4 : NULL, i < m ? g[3] : 0, &addr);
+            if (rc != ZBC_OK) return rc;
+            if (at != ACT_NONE) L->obj->slots[at] = addr;
+        } else
+            addr = L->obj->slots[e[1]];
+        if (r->n_ad == r->cap_ad) {
+            uint32_t cap = r->cap_ad ? 2 * r->cap_ad : 8;
+            void *p = realloc(r->ad, cap * sizeof(*r->ad));
+            if (!p) return ZBC_ERR_SOLVE_FAIL;
+            r->ad = p; r->cap_ad = cap;
+        }
+        struct act_addr_s *h = &r->ad[r->n_ad++];
+        h->sp = e[0]; h->node = node; h->site = r->by_site[node]; h->at = r->clock;
+        h->held = 1; h->perm = e[3] != ACT_NONE && L->obj->slots[e[3]] != 0;
+        h->addr = addr; h->size = L->obj->slots[e[2]];
+        {   /* A11b2: the owner log, as pyvm's ledger entry (stim, type_qname) */
+            const zbc_actnode *nd = zbc_act_node(L->img, L->act, node);
+            h->oid = stim_own_add(L->host ? L->host->stims : NULL, L->stim,
+                                  nd ? zbc_image_act_str(L->img, nd->type) : "",
+                                  zbc_image_act_str(L->img, e[0]), h->addr, h->size);
+        }
+    }
+    return ZBC_OK;
+}
+
+/* pyvm Activation._addr_release at `node`'s end: its non-permanent ledger
+ * entries become released ones, keeping the latest of each (moved last:
+ * pyvm's released dict is in release order). */
+static void act_addr_release(zbc_actrun_t *r, uint32_t node, zbc_stims_t *st) {
+    for (uint32_t k = 0; k < r->n_ad; ) {
+        struct act_addr_s h = r->ad[k];
+        if (!h.held || h.perm || h.node != node) { k++; continue; }
+        stim_own_release(st, h.oid);
+        uint32_t j;
+        for (j = 0; j < r->n_ad; j++) {
+            const struct act_addr_s *o = &r->ad[j];
+            if (!o->held && o->sp == h.sp && o->node == h.node && o->site == h.site
+                    && o->addr == h.addr && o->size == h.size) break;
+        }
+        if (j < r->n_ad && r->ad[j].at < h.at) r->ad[j].at = h.at;
+        memmove(&r->ad[k], &r->ad[k + 1], (r->n_ad - k - 1) * sizeof(h));
+        r->n_ad--;
+        if (j == r->n_ad + 1) {
+            h.held = 0;
+            r->ad[r->n_ad++] = h;
+        }
+    }
+}
+
 /* pyvm Activation.solve for a node of cone `ci` with no picks, pools or
  * claims: the constraints in force, the pins, the cone's witness if it is a
  * solution of this solve (_reuse), else a solve (_attempt), then commit. */
@@ -1741,6 +2171,9 @@ static int act_solve(interp_locals_t *L, uint32_t ci, uint64_t seed) {
             pin_val[npin++] = act_domain_value(pv[i], v);
         }
     }
+    rc = act_apart(L, ci, node);
+    if (rc != ZBC_OK) goto out;
+    rc = ZBC_ERR_SOLVE_FAIL;
     if (zbc_act_node(img, a, node)->n_picks) {
         /* picks skip _reuse (pyvm: only picks[0] is used) */
         rc = act_pick(L, ci, en, pin_var, pin_val, npin, seed, vals, adds);
@@ -1748,7 +2181,7 @@ static int act_solve(interp_locals_t *L, uint32_t ci, uint64_t seed) {
         goto committed;
     }
     /* _reuse */
-    int reuse = r->wit_valid[ci] && !r->wit_taken[node];
+    int reuse = r->wit_valid[ci] && !r->wit_taken[node] && !r->apart;
     for (uint32_t i = 0; reuse && i < nc; i++)
         if (en[i] && !r->wit_en[cone->con0 + i - r->con_lo]) reuse = 0;
     for (uint32_t k = 0; reuse && k < npin; k++)
@@ -1792,9 +2225,14 @@ committed:
         rc = act_claim(L, node, comp);
         if (rc != ZBC_OK) goto out;
     }
+    if (act_addr_quads(img, zbc_act_node(img, a, node))) {
+        rc = act_addr_claim(L, node);
+        if (rc != ZBC_OK) goto out;
+    }
     if (ev_mask(L) & ZBC_EV_SOLVE) ev_solve(L, ci, en, seed);
     rc = ZBC_OK;
 out:
+    act_apart_free(r);
     free(en); free(pv); free(vals); free(pin_var); free(pin_val); free(adds);
     return rc;
 }
@@ -1819,6 +2257,7 @@ static int act_exit_node(interp_locals_t *L) {
     zbc_actrun_t *r = L->ar;
     if (L->node >= a->n_nodes) return ZBC_OK;
     act_release(r, L->node);
+    act_addr_release(r, L->node, L->host ? L->host->stims : NULL);
     const zbc_actnode *n = zbc_act_node(img, a, L->node);
     for (uint32_t k = 0; k < n->n_bwrites; k++) {
         const zbc_actwrite *w = zbc_act_write(img, n->bwrite0 + k);
@@ -2001,6 +2440,7 @@ static zsp_frame_t *halt(zsp_thread_t *thread, interp_locals_t *L,
         }
     }
     if (L->host && L->host->dbg) dbg_unlink(L->host->dbg, L);
+    frame_stim_end(L);
     actrun_release(L->ar);
     L->ar = NULL;
     free(L->key_cnt);
@@ -2298,6 +2738,7 @@ zsp_frame_t *zbc_interp_task(zsp_timebase_t *tb, zsp_thread_t *thread,
         L->invoke_yield = 0;
         L->call_ret_reg = -1;
         L->sync_call = 0;
+        L->ans_ready = 0;
         L->self_thread = thread;
         L->parent_locals = (interp_locals_t *)0;   /* set by the parent's SPAWN */
         L->parent_thread = (zsp_thread_t *)0;
@@ -2314,6 +2755,15 @@ zsp_frame_t *zbc_interp_task(zsp_timebase_t *tb, zsp_thread_t *thread,
         L->dbg_listed = 0;
         L->dbg_err = 0;
         if (L->dbg_id) dbg_link(L->host->dbg, L, ret);
+        {
+            /* A10c1: a called or root frame is named here; a created
+             * thread's (SPAWN, fork INVOKE) by its creator after. */
+            const interp_locals_t *P = ret->prev && ret->prev->func == &zbc_interp_task
+                ? zsp_frame_locals(ret->prev, interp_locals_t) : NULL;
+            L->stim[0] = 0;
+            L->action = 0;
+            if (is_root || P) frame_stim(L, P, is_root);
+        }
         memset(L->slots, 0, 8u * (nregs + nlocals));
         ret->idx = 1;
 
@@ -2507,7 +2957,7 @@ resume:
 
         /* Component attributes (P1.5): slot a1 of the frame's instance
          * (cbase: its node's instance, else the host's, set per call by
-         * pssvm_call_start; frame_comp). */
+         * zbrt_call_start; frame_comp). */
         case ZBC_OP_LD_COMP:
             if (!L->img->cobj) return halt(thread, L, ZBC_ERR_NO_OBJ, in->op, 0);
             if (L->comp == COMP_UNCHOSEN) return halt(thread, L, ZBC_ERR_COMP_UNCHOSEN, in->op, 0);
@@ -2667,6 +3117,7 @@ resume:
                     (const uint64_t *)0, (uint32_t)0, L->run, start,
                     L->act, cnode_arg, ccomp, L->ar);
                 zsp_frame_locals(nb->leaf, interp_locals_t)->executor = L->executor;
+                frame_stim(zsp_frame_locals(nb->leaf, interp_locals_t), L, 0);
                 L->pc++;
                 break;
             }
@@ -2710,6 +3161,7 @@ resume:
             cl->parent_locals = L;
             cl->parent_thread = thread;
             cl->executor = L->executor;
+            frame_stim(cl, L, 0);
             cl->counted = 0;                    /* JOIN decides joinability */
             L->children[L->n_children++] = cl;
             L->pc++;
@@ -3000,15 +3452,14 @@ resume:
                     && fn_id != ZBC_BUILTIN_FATAL_MSG && fn_id != ZBC_BUILTIN_PRINT
                     && (fn_id < ZBC_BUILTIN_FILE_OPEN || fn_id > ZBC_BUILTIN_URANDOM_RANGE)) {
                 zbc_yield_t *y = L->host->yield;
-                if (y->state == ZBC_YIELD_DONE && y->frame == L) {
-                    answer = y->value;
+                if (L->ans_ready) {
+                    answer = L->ans_value;
                     have_answer = 1;
                     /* A struct result: its leaves, for LD_RES (F6.4b2). */
-                    for (uint32_t i = 0; i < n_res; i++) L->results[i] = y->values[i];
-                    y->state = ZBC_YIELD_NONE;
-                    y->frame = NULL;
-                    y->thread = NULL;
+                    for (uint32_t i = 0; i < n_res; i++) L->results[i] = L->ans_values[i];
+                    L->ans_ready = 0;
                 } else {
+                    int synced = 0;
                     if (y->state == ZBC_YIELD_NONE) {
                         y->fn_id = fn_id;
                         y->n_args = nval;
@@ -3039,13 +3490,33 @@ resume:
                         y->executor = L->executor;
                         y->pc = L->coro->code_start + L->pc;
                         y->state = ZBC_YIELD_PENDING;
+                        /* A6a2: a linked handler answers a non-blocking
+                         * import here, with no request. */
+                        if (y->sync && y->kind == ZBC_YIELD_IMPORT
+                                && !(y->flags & ZBC_F_BLOCKING)) {
+                            int s = y->sync(y->sync_ctx, y);
+                            if (s != 0) {
+                                y->state = ZBC_YIELD_NONE;
+                                y->frame = NULL;
+                                y->thread = NULL;
+                            }
+                            if (s < 0) return halt(thread, L, ZBC_ERR_RUNTIME, in->op, 0);
+                            if (s > 0) {
+                                answer = y->value;
+                                have_answer = 1;
+                                for (uint32_t i = 0; i < n_res; i++) L->results[i] = y->values[i];
+                                synced = 1;
+                            }
+                        }
                     }
-                    /* Off the ready queue until the answer (or another
-                     * thread's request is still open: wait behind it). */
-                    if (y->frame == L) thread->flags |= ZSP_THREAD_FLAGS_BLOCKED;
-                    else zsp_timebase_yield(thread);
-                    L->ev_skip_pc = L->pc;   /* the IMPORT runs again */
-                    return ret;
+                    if (!synced) {
+                        /* Off the ready queue until the answer (or another
+                         * thread's request is still open: wait behind it). */
+                        if (y->frame == L) thread->flags |= ZSP_THREAD_FLAGS_BLOCKED;
+                        else zsp_timebase_yield(thread);
+                        L->ev_skip_pc = L->pc;   /* the IMPORT runs again */
+                        return ret;
+                    }
                 }
             }
 
@@ -3362,11 +3833,9 @@ resume:
                 zbc_yield_t *y = L->host->yield;
                 const zbc_coro *c = &L->img->coros[target];
                 int evc = (zbc_ev_mask(L->host->events, target) & ZBC_EV_CALL) != 0;
-                if (y->state == ZBC_YIELD_DONE && y->frame == L) {
-                    uint64_t rv = y->value;
-                    y->state = ZBC_YIELD_NONE;
-                    y->frame = NULL;
-                    y->thread = NULL;
+                if (L->ans_ready) {
+                    uint64_t rv = L->ans_value;
+                    L->ans_ready = 0;
                     if (a1 != 0xFFFFFFFFu) L->regs[a1] = rv;
                     if (evc) {
                         zbc_ev_sink_t *s = L->host->events;
@@ -3444,7 +3913,9 @@ resume:
                                      L->obj, L->base, L->spawn_budget, L->host,
                                      L->seed_state, (const uint64_t *)L->staged,
                                      L->depth + 1, L->run, (uint32_t)0,
-                                     L->act, L->node, L->comp, L->ar);
+                                     L->act, L->node,
+                                     /* ZBC_F_AT: the callee's own instance (calls.md) */
+                                     (in->flags & ZBC_F_AT) ? in->imm : L->comp, L->ar);
             L->sync_call = 0;
             if (thread->leaf != ret || (thread->flags & ZSP_THREAD_FLAGS_BLOCKED))
                 return cr;   /* the callee suspended: the scheduler resumes it */

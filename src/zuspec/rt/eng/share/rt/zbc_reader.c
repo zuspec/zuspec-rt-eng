@@ -225,6 +225,7 @@ int zbc_image_open(zbc_image_t *img, const void *data, size_t size) {
     img->covs = NULL;    img->cov_count = 0;
     img->locals = NULL;  img->local_count = 0;
     img->spin_stuck = NULL;
+    img->progress = NULL;
     img->acttab = NULL;  img->acts = NULL;   img->actnodes = NULL;  img->actscopes = NULL;
     img->actsites = NULL; img->actwrites = NULL;
     img->actlist = NULL; img->actstr_off = NULL; img->actstrb = NULL; img->actblob = NULL;

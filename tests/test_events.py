@@ -278,19 +278,19 @@ def test_a_coroutine_mask_limits_the_events_to_it(eng):
 
 
 def test_pssvm_calls_raise_events_into_the_engines_sink(_rawlib):
-    """pssvm_set_events: a pssvm call raises the same events as zbc_run."""
+    """zbrt_set_events: a pssvm call raises the same events as zbc_run."""
     lib = _rawlib
     _setup(lib)
     vp = ctypes.c_void_p
-    lib.pssvm_load.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
-    lib.pssvm_load.restype = vp
-    lib.pssvm_set_events.argtypes = [vp, vp]
-    lib.pssvm_call_start.argtypes = [vp, ctypes.c_char_p, ctypes.c_char_p,
+    lib.zbrt_load.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
+    lib.zbrt_load.restype = vp
+    lib.zbrt_set_events.argtypes = [vp, vp]
+    lib.zbrt_call_start.argtypes = [vp, ctypes.c_char_p, ctypes.c_char_p,
                                      ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64]
-    lib.pssvm_call_start.restype = vp
-    lib.pssvm_run.argtypes = [vp]
-    lib.pssvm_call_end.argtypes = [vp]
-    lib.pssvm_free.argtypes = [vp]
+    lib.zbrt_call_start.restype = vp
+    lib.zbrt_run.argtypes = [vp]
+    lib.zbrt_call_end.argtypes = [vp]
+    lib.zbrt_free.argtypes = [vp]
     model = _fact_model(3, store=False)
     mask = ev.EV_STMT | ev.EV_CALL
     want = py_events(model, mask)
@@ -301,19 +301,19 @@ def test_pssvm_calls_raise_events_into_the_engines_sink(_rawlib):
         data.extend(ctypes.string_at(p, n))
 
     img = model.to_bytes()
-    e = lib.pssvm_load(img, len(img), None)
+    e = lib.zbrt_load(img, len(img), None)
     sink = lib.zbc_ev_new(out, None)
     try:
         lib.zbc_ev_watch(sink, mask, -1)
-        lib.pssvm_set_events(e, sink)
-        h = lib.pssvm_call_start(e, b"", b"", None, 0, 0)
+        lib.zbrt_set_events(e, sink)
+        h = lib.zbrt_call_start(e, b"", b"", None, 0, 0)
         assert h
-        lib.pssvm_error.argtypes = [vp, vp]
-        lib.pssvm_error.restype = ctypes.c_char_p
-        assert lib.pssvm_run(h) == 0, lib.pssvm_error(e, h)   # PSSVM_DONE
-        lib.pssvm_call_end(h)
+        lib.zbrt_error.argtypes = [vp, vp]
+        lib.zbrt_error.restype = ctypes.c_char_p
+        assert lib.zbrt_run(h) == 0, lib.zbrt_error(e, h)   # ZBRT_DONE
+        lib.zbrt_call_end(h)
     finally:
-        lib.pssvm_free(e)
+        lib.zbrt_free(e)
         lib.zbc_ev_delete(sink)
     _, _, got = binary.read(bytes(data))
     assert _norm(got) == _norm(want)
@@ -344,19 +344,19 @@ def test_pssvm_answers_raise_access_and_import_events(_rawlib):
     lib = _rawlib
     _setup(lib)
     vp, sz = ctypes.c_void_p, ctypes.c_size_t
-    lib.pssvm_load.argtypes = [ctypes.c_char_p, sz, ctypes.c_char_p]
-    lib.pssvm_load.restype = vp
-    lib.pssvm_set_events.argtypes = [vp, vp]
-    lib.pssvm_call_start.argtypes = [vp, ctypes.c_char_p, ctypes.c_char_p,
+    lib.zbrt_load.argtypes = [ctypes.c_char_p, sz, ctypes.c_char_p]
+    lib.zbrt_load.restype = vp
+    lib.zbrt_set_events.argtypes = [vp, vp]
+    lib.zbrt_call_start.argtypes = [vp, ctypes.c_char_p, ctypes.c_char_p,
                                      ctypes.c_char_p, sz, ctypes.c_uint64]
-    lib.pssvm_call_start.restype = vp
-    lib.pssvm_run.argtypes = [vp]
-    from test_pssvm_host import PssvmReq
-    lib.pssvm_take.argtypes = [vp]
-    lib.pssvm_take.restype = ctypes.POINTER(PssvmReq)
-    lib.pssvm_complete.argtypes = [vp, ctypes.c_uint32, ctypes.c_char_p, sz]
-    lib.pssvm_call_end.argtypes = [vp]
-    lib.pssvm_free.argtypes = [vp]
+    lib.zbrt_call_start.restype = vp
+    lib.zbrt_run.argtypes = [vp]
+    from test_zbrt_host import ZbrtReq
+    lib.zbrt_take.argtypes = [vp]
+    lib.zbrt_take.restype = ctypes.POINTER(ZbrtReq)
+    lib.zbrt_complete.argtypes = [vp, ctypes.c_uint32, ctypes.c_char_p, sz]
+    lib.zbrt_call_end.argtypes = [vp]
+    lib.zbrt_free.argtypes = [vp]
     m = _mem_model(regs=[(2, 3), (3, 3)])
     root = m.coros[0]
     # then imp7(r3) -> r2 (returns 0x55); no component to store into
@@ -371,32 +371,32 @@ def test_pssvm_answers_raise_access_and_import_events(_rawlib):
         data.extend(ctypes.string_at(p, n))
 
     img = m.to_bytes()
-    e = lib.pssvm_load(img, len(img), None)
+    e = lib.zbrt_load(img, len(img), None)
     sink = lib.zbc_ev_new(out, None)
     try:
         lib.zbc_ev_watch(sink, mask, -1)
-        lib.pssvm_set_events(e, sink)
-        h = lib.pssvm_call_start(e, b"", b"", None, 0, 0)
+        lib.zbrt_set_events(e, sink)
+        h = lib.zbrt_call_start(e, b"", b"", None, 0, 0)
         # write, read32, read8, imp7: an answer is its request's size
-        MEM, USER = 0, 16                           # PSSVM_API_MEM / PSSVM_API_USER
+        MEM, USER = 0, 16                           # ZBRT_API_MEM / ZBRT_API_USER
         for api, a in [(MEM, None), (MEM, (0xAB, 4)), (MEM, (0xAB, 1)), (USER, (0x55, 8))]:
-            assert lib.pssvm_run(h) == 1            # PSSVM_REQS
-            q = lib.pssvm_take(h)
+            assert lib.zbrt_run(h) == 1            # ZBRT_REQS
+            q = lib.zbrt_take(h)
             assert q
             q = q.contents
             assert q.api == api
             if api == USER:
                 assert q.fn == 7
             if a is None:
-                assert lib.pssvm_complete(h, q.req_id, None, 0) == 0
+                assert lib.zbrt_complete(h, q.req_id, None, 0) == 0
             else:
-                assert lib.pssvm_complete(h, q.req_id, a[0].to_bytes(a[1], "little"), a[1]) == 0
-        lib.pssvm_error.argtypes = [vp, vp]
-        lib.pssvm_error.restype = ctypes.c_char_p
-        assert lib.pssvm_run(h) == 0, lib.pssvm_error(e, h)
-        lib.pssvm_call_end(h)
+                assert lib.zbrt_complete(h, q.req_id, a[0].to_bytes(a[1], "little"), a[1]) == 0
+        lib.zbrt_error.argtypes = [vp, vp]
+        lib.zbrt_error.restype = ctypes.c_char_p
+        assert lib.zbrt_run(h) == 0, lib.zbrt_error(e, h)
+        lib.zbrt_call_end(h)
     finally:
-        lib.pssvm_free(e)
+        lib.zbrt_free(e)
         lib.zbc_ev_delete(sink)
     _, _, got = binary.read(bytes(data))
     assert [r["kind"] for r in want].count(ev.ACCESS) == 3

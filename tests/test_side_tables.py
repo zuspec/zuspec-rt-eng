@@ -11,7 +11,7 @@ from zuspec.be.bc.model import Instr, Op, ZbcModel
 from zuspec.rt.eng import host as nhost
 from test_engine_components import C
 from test_native_host import _IO
-from test_pssvm_host import _code_model
+from test_zbrt_host import _code_model
 
 
 def _tabled(profile="codegen"):

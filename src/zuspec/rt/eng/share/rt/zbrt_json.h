@@ -1,10 +1,10 @@
 /*
- * pssvm_json.h -- the small JSON reader and writer the debug stub
- * (pssvm_stub.c) and the DPI server (pssvm_dpi.c) share. Internal: static
+ * zbrt_json.h -- the small JSON reader and writer the debug stub
+ * (zbrt_stub.c) and the DPI server (zbrt_dpi.c) share. Internal: static
  * functions, included by the C files that use them.
  */
-#ifndef PSSVM_JSON_H
-#define PSSVM_JSON_H
+#ifndef ZBRT_JSON_H
+#define ZBRT_JSON_H
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,9 +12,9 @@
 #include <string.h>
 
 #if defined(__GNUC__)
-#define PSSVM_JSON_UNUSED __attribute__((unused))
+#define ZBRT_JSON_UNUSED __attribute__((unused))
 #else
-#define PSSVM_JSON_UNUSED
+#define ZBRT_JSON_UNUSED
 #endif
 
 
@@ -31,7 +31,7 @@ typedef struct jv {
     size_t      rawlen;
 } jv;
 
-static PSSVM_JSON_UNUSED void jfree(jv *x) {
+static ZBRT_JSON_UNUSED void jfree(jv *x) {
     free(x->s);
     for (int j = 0; j < x->n; j++) {
         jfree(&x->v[j]);
@@ -41,13 +41,13 @@ static PSSVM_JSON_UNUSED void jfree(jv *x) {
     memset(x, 0, sizeof(*x));
 }
 
-static PSSVM_JSON_UNUSED void jws(const char **p) {
+static ZBRT_JSON_UNUSED void jws(const char **p) {
     while (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r') (*p)++;
 }
 
-static PSSVM_JSON_UNUSED int jparse(const char **p, jv *x, int depth);
+static ZBRT_JSON_UNUSED int jparse(const char **p, jv *x, int depth);
 
-static PSSVM_JSON_UNUSED char *jstring(const char **p) {
+static ZBRT_JSON_UNUSED char *jstring(const char **p) {
     const char *q = *p + 1;
     size_t cap = 16, n = 0;
     char *o = malloc(cap);
@@ -89,7 +89,7 @@ static PSSVM_JSON_UNUSED char *jstring(const char **p) {
     return o;
 }
 
-static PSSVM_JSON_UNUSED int jparse(const char **p, jv *x, int depth) {
+static ZBRT_JSON_UNUSED int jparse(const char **p, jv *x, int depth) {
     memset(x, 0, sizeof(*x));
     if (depth > 64) return -1;
     jws(p);
@@ -154,17 +154,17 @@ done:
     return 0;
 }
 
-static PSSVM_JSON_UNUSED jv *jget(jv *o, const char *key) {
+static ZBRT_JSON_UNUSED jv *jget(jv *o, const char *key) {
     if (o == NULL || o->t != J_OBJ) return NULL;
     for (int j = 0; j < o->n; j++)
         if (!strcmp(o->k[j], key)) return &o->v[j];
     return NULL;
 }
-static PSSVM_JSON_UNUSED int jisint(const jv *x) { return x != NULL && x->t == J_INT; }
+static ZBRT_JSON_UNUSED int jisint(const jv *x) { return x != NULL && x->t == J_INT; }
 
 typedef struct { char *b; size_t n, cap; } sbuf;
 
-static PSSVM_JSON_UNUSED void sb_put(sbuf *s, const char *t, size_t n) {
+static ZBRT_JSON_UNUSED void sb_put(sbuf *s, const char *t, size_t n) {
     if (s->n + n + 1 > s->cap) {
         while (s->n + n + 1 > s->cap) s->cap = s->cap ? 2 * s->cap : 256;
         s->b = realloc(s->b, s->cap);
@@ -173,7 +173,7 @@ static PSSVM_JSON_UNUSED void sb_put(sbuf *s, const char *t, size_t n) {
     s->n += n;
     s->b[s->n] = 0;
 }
-static PSSVM_JSON_UNUSED void sb_f(sbuf *s, const char *fmt, ...) {
+static ZBRT_JSON_UNUSED void sb_f(sbuf *s, const char *fmt, ...) {
     char tmp[256];
     va_list ap;
     va_start(ap, fmt);
@@ -182,7 +182,7 @@ static PSSVM_JSON_UNUSED void sb_f(sbuf *s, const char *fmt, ...) {
     if (n >= (int)sizeof(tmp)) n = sizeof(tmp) - 1;
     sb_put(s, tmp, (size_t)n);
 }
-static PSSVM_JSON_UNUSED void sb_str(sbuf *s, const char *t) {
+static ZBRT_JSON_UNUSED void sb_str(sbuf *s, const char *t) {
     sb_put(s, "\"", 1);
     for (; t && *t; t++) {
         unsigned char c = (unsigned char)*t;
@@ -193,4 +193,4 @@ static PSSVM_JSON_UNUSED void sb_str(sbuf *s, const char *t) {
     sb_put(s, "\"", 1);
 }
 
-#endif /* PSSVM_JSON_H */
+#endif /* ZBRT_JSON_H */

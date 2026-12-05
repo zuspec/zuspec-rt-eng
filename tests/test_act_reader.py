@@ -19,7 +19,7 @@ from zuspec.be.bc.model import ZbcModel
 from zuspec.be.bc.format.emit_dataclass import CLASSES as REC
 
 from test_native_host import _IO
-from test_pssvm_host import _code_model
+from test_zbrt_host import _code_model
 
 ZBC_ERR_BAD_SECTIONS = -5
 _IMG_BYTES = 8192          # > sizeof(zbc_image_t)

@@ -176,10 +176,44 @@ def test_a_node_in_another_instance_needs_the_activity_table(eng):
     assert run_image(eng, data).status == ZBC_ERR_COMP_INIT
 
 
-def test_run_start_and_run_end_are_refused(eng):
+def _hooked(run_end):
+    """$comp_init sets a2 = 7, $run_start a2 = 10; root: a0 = a2 + 5,
+    returns a0 (15: $run_start ran first); $run_end is ``run_end``."""
+    model = _with_comps([
+        ("root", [Instr(Op.LD_COMP, args=(0, 2)), C(1, 5),
+                  Instr(Op.ADD, args=(2, 0, 1)), Instr(Op.ST_COMP, args=(2, 0)),
+                  Instr(Op.LD_COMP, args=(3, 0)), Instr(Op.RET, args=(3,))]),
+        ("$comp_init", [C(0, 7), Instr(Op.ST_COMP, args=(0, 2)), Instr(Op.RET)]),
+        ("$run_start", [C(0, 10), Instr(Op.ST_COMP, args=(0, 2)), Instr(Op.RET)]),
+        ("$run_end", run_end),
+    ])
+    model.components.run_hooks = True
+    return model
+
+
+def test_run_start_runs_before_the_entry_and_run_end_keeps_its_result(eng):
     """A tree with run_start/run_end blocks (ZBC_COMP_F_RUN_HOOKS: $run_start
-    and $run_end follow $comp_init) is refused until the engine runs them
-    around the entry (M1d F1.15), rather than its blocks skipped."""
+    and $run_end follow $comp_init) runs them around the entry, in instance
+    0, as the oracle (vm.py ``_drain``); $run_end's RET leaves the entry's
+    return value alone."""
+    model = _hooked([C(0, 99), Instr(Op.RET, args=(0,))])
+    res = run_image(eng, model.to_bytes())
+    assert res.status == 0
+    assert res.retval == run_model(model).retval == 15
+
+
+def test_run_end_runs_after_the_entry(eng):
+    """$run_end that reads past the component object fails the run, so it
+    ran; the oracle fails it too."""
+    model = _hooked([Instr(Op.LD_COMP, args=(0, 50)), Instr(Op.RET)])
+    assert run_image(eng, model.to_bytes()).status == ZBC_ERR_OOB_COMP
+    with pytest.raises(Exception):
+        run_model(model)
+
+
+def test_run_hooks_without_their_coroutines_are_refused(eng):
+    """ZBC_COMP_F_RUN_HOOKS with no $run_start/$run_end after $comp_init is
+    refused rather than run without them."""
     data = _counter().to_bytes()
     from zuspec.be.bc.format.reader import read_image
     p = [s.payload for s in read_image(data).sections
@@ -189,3 +223,4 @@ def test_run_start_and_run_end_are_refused(eng):
     at = data.index(bytes(p))
     data = data[:at] + rec.to_bytes() + data[at + REC["zbc_comp"].size():]
     assert run_image(eng, data).status == ZBC_ERR_COMP_INIT
+

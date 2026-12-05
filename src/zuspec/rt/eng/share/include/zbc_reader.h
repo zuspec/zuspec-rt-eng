@@ -189,6 +189,9 @@ typedef struct {
      * when its frame made no progress since it last resumed (zbc_run's
      * deadlock check reads and clears it around each thread run). */
     uint32_t          *spin_stuck;
+    /* Grows by one for each thread run that was not stuck (a run that
+     * stopped on a request counts too): pyvm's VM.progress. */
+    uint64_t          *progress;
 } zbc_image_t;
 
 /* Validate + index. Returns ZBC_OK or a negative ZBC_ERR_*. */

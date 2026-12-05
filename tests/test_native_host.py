@@ -1,7 +1,7 @@
 """P4.3d: the C engine driven from Python like the Python VM.
 
 ``zuspec.rt.eng.host`` has be-bc's ``HostCall`` / ``run_sync`` shape over
-``pssvm_*``, so the same Python memory and import mocks answer both engines
+``zbrt_*``, so the same Python memory and import mocks answer both engines
 and give the same result and the same sequence of host calls.
 """
 
@@ -18,7 +18,7 @@ from zuspec.be.bc.model import (BUILTIN_READ, BUILTIN_WRITE, INSTR_F_BLOCKING,
 from zuspec.rt.eng import host as nhost
 from test_engine_call import _fact
 from test_engine_components import C
-from test_pssvm_host import _code_model, _with_fact_entry, _VOID
+from test_zbrt_host import _code_model, _with_fact_entry, _VOID
 
 
 class _LogMemory:
@@ -166,7 +166,7 @@ def test_a_bad_image_or_entry_is_a_native_error(_rawlib):
             eng.call("nope")
 
 
-# P4.4e: WAIT EVENT and pssvm_notify. root spins until a0 is set, which
+# P4.4e: WAIT EVENT and zbrt_notify. root spins until a0 is set, which
 # only the interrupt handler `irq` does (a0 = a2 + 5); it returns a0.
 def _irq_model():
     from zuspec.be.bc.model import INSTR_F_SPIN, EntryPoint
@@ -319,7 +319,7 @@ def test_a_notification_with_no_handler_is_recorded_undelivered(_rawlib):
 
 def test_an_action_entry_reads_and_writes_its_own_object(_rawlib):
     # P4.8d2: an action entry runs on an object of its fields
-    # (pssvm_call_start_obj), as pyvm's root_frame(coro, obj=...) does.
+    # (zbrt_call_start_obj), as pyvm's root_frame(coro, obj=...) does.
     from zuspec.be.bc.model import EntryPoint
     model = _code_model([Instr(Op.LD_FIELD, args=(0, 1)),
                          Instr(Op.CONST, args=(1,), imm=10),
@@ -335,25 +335,61 @@ def test_an_action_entry_reads_and_writes_its_own_object(_rawlib):
             nhost.run_sync(eng.call("act"))       # no object: LD_FIELD fails
 
 
-def test_a_second_traversal_is_refused_while_one_is_active(_rawlib):
-    # pssvm-plan step 5: one traversal at a time. pyvm queues a second one
-    # (WAIT TURN); this engine does not queue yet and refuses it at start
-    # rather than run two activations over one tree.
+def test_a_second_traversal_queues_while_one_is_active(_rawlib):
+    # A5 (host-abi.md "Concurrent calls"): one traversal at a time; a second
+    # waits its TURN, running nothing, until the first ends; the queue is
+    # FIFO by first run and ending a queued call drops it. A function call
+    # never queues.
     from zuspec.be.bc.model import EntryPoint
     model = _code_model([Instr(Op.WAIT, imm=10), Instr(Op.RET)])
     model.entries = {"act": EntryPoint(coro=0, kind="action"),
                      "fn": EntryPoint(coro=0, kind="function")}
     with nhost.Engine(_rawlib, model.to_bytes()) as eng:
         a = eng.call("act")
-        assert a.run().status_name == "WAIT"
-        with pytest.raises(nhost.NativeError,
-                           match="traversal 'act' is still active.*does not "
-                                 "queue a second traversal"):
-            eng.call("act")
-        f = eng.call("fn")                         # a function call is fine
+        assert a.run().on == "TIME"
+        b, c, d = eng.call("act"), eng.call("act"), eng.call("act")
+        assert (b.run().on, c.run().on, d.run().on) == ("TURN",) * 3
+        f = eng.call("fn")                         # a function call runs
+        assert f.run().on == "TIME"
         f.end()
         nhost.run_sync(a, None, None)              # DONE frees the slot
-        b = eng.call("act")
-        b.end()
+        assert c.run().on == "TURN"                # b queued first
+        b.end()                                    # dropped: c is next
+        assert d.run().on == "TURN"
+        assert c.run().on == "TIME"
+        c.end()                                    # ended while active
+        assert d.run().on == "TIME"
         a.end()
-        eng.call("act").end()
+        d.end()
+
+
+def test_two_dpi_engines_keep_their_own_argument_stage(_rawlib, tmp_path):
+    """A1: zbrt_dpi_load loads a second engine in one process, and each
+    engine stages its own call arguments (and seed and messages), so
+    interleaved pushes do not mix."""
+    import ctypes
+    vp, cp, u64 = ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint64
+    lib = _rawlib
+    for name, args, res in [("zbrt_dpi_load", [cp, cp], vp),
+                            ("zbrt_dpi_arg_push", [vp, u64], None),
+                            ("zbrt_dpi_call_start", [vp, cp, cp], vp),
+                            ("zbrt_dpi_run", [vp], ctypes.c_int),
+                            ("zbrt_dpi_result", [vp], u64),
+                            ("zbrt_dpi_error", [vp, vp], cp),
+                            ("zbrt_dpi_msg_next", [vp], cp)]:
+        fn = getattr(lib, name)
+        fn.argtypes, fn.restype = args, res
+    img = tmp_path / "fact.zbc"
+    img.write_bytes(_with_fact_entry(3).to_bytes())
+    e1 = lib.zbrt_dpi_load(str(img).encode(), b"seed=1")
+    assert e1, lib.zbrt_dpi_error(None, None)
+    e2 = lib.zbrt_dpi_load(str(img).encode(), b"seed=2")
+    assert e2, lib.zbrt_dpi_error(None, None)
+    lib.zbrt_dpi_arg_push(e1, 5)
+    lib.zbrt_dpi_arg_push(e2, 3)
+    h1 = lib.zbrt_dpi_call_start(e1, b"fact", b"")
+    h2 = lib.zbrt_dpi_call_start(e2, b"fact", b"")
+    assert h1 and h2, lib.zbrt_dpi_error(None, None)
+    assert lib.zbrt_dpi_run(h1) == nhost.DONE and lib.zbrt_dpi_run(h2) == nhost.DONE
+    assert (lib.zbrt_dpi_result(h1), lib.zbrt_dpi_result(h2)) == (120, 6)
+    assert lib.zbrt_dpi_msg_next(e1) == b"" and lib.zbrt_dpi_msg_next(e2) == b""

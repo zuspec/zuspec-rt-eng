@@ -1,6 +1,6 @@
 """The debug stub over the C engine (pssc P4.5c1): be-bc's ``interp.debug.Stub``
 protocol (be-bc docs/spec/debug-stub.md) served from Python, with the stops
-of :mod:`host` (``pssvm_dbg_*``). A stop is a host yield: the run thread's
+of :mod:`host` (``zbrt_dbg_*``). A stop is a host yield: the run thread's
 :func:`host.run_sync` calls the stub's ``on_stop``, which blocks until a
 request resumes the call.
 
