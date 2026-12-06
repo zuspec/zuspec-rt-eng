@@ -725,6 +725,13 @@ typedef struct zbc_actrun_s {
      * the root frame's stimulus id (Activation.stim). */
     uint32_t *visits;
     char      stim[ZBC_STIM_MAX];
+    /* 3.1a (pyvm Activation.infer_on / infer_tried, M9a5): per node, the
+     * inferred node whose hidden subtree it is in (or ACT_NONE); per
+     * inferred node, whether its constraints are on and whether its
+     * consumer's solve tried it; infer_run: the node to run next. */
+    uint32_t *infer_root;
+    uint8_t  *infer_on, *infer_tried;
+    uint32_t  infer_run;
 } zbc_actrun_t;
 
 static int act_slots_has(const struct act_slots_s *x, uint32_t slot) {
@@ -759,7 +766,7 @@ static zbc_actrun_t *actrun_new(const zbc_image_t *img, const zbc_act *a) {
     }
     uint32_t ncon = chi > clo ? chi - clo : 0, nvar = vhi > vlo ? vhi - vlo : 0;
     size_t sz = sizeof(zbc_actrun_t) + 8u * (size_t)nvar + 4u * (3u * (size_t)nn + nc)
-        + 3u * nn + ns + nc + a->n_cones + ncon + nvar;
+        + 3u * nn + ns + nc + a->n_cones + ncon + nvar + 6u * nn;
     zbc_actrun_t *r = (zbc_actrun_t *)calloc(1, sz);
     if (!r) return NULL;
     uint8_t *p = (uint8_t *)(r + 1);
@@ -768,6 +775,7 @@ static zbc_actrun_t *actrun_new(const zbc_image_t *img, const zbc_act *a) {
     r->entered_at = (uint32_t *)p; p += 4u * (size_t)nc;
     r->site_of = (uint32_t *)p;    p += 4u * (size_t)nn;
     r->visits = (uint32_t *)p;     p += 4u * (size_t)nn;
+    r->infer_root = (uint32_t *)p; p += 4u * (size_t)nn;
     r->wit_taken = p; p += nn;
     r->wit_free = p;  p += nvar;
     r->committed = p; p += nn;
@@ -775,9 +783,18 @@ static zbc_actrun_t *actrun_new(const zbc_image_t *img, const zbc_act *a) {
     r->fired = p;     p += ns;
     r->entered = p;   p += nc;
     r->wit_valid = p; p += a->n_cones;
-    r->wit_en = p;
+    r->wit_en = p;    p += ncon;
+    r->infer_on = p;    p += nn;
+    r->infer_tried = p;
+    r->infer_run = ACT_NONE;
     r->con_lo = clo; r->var_lo = vlo;
-    for (uint32_t i = 0; i < nn; i++) r->by_site[i] = r->site_of[i] = ACT_NONE;
+    for (uint32_t i = 0; i < nn; i++) {
+        r->by_site[i] = r->site_of[i] = ACT_NONE;
+        uint32_t x = i;
+        while (x != ACT_NONE && x < nn && zbc_act_node(img, a, x)->infer0 == ACT_NONE)
+            x = zbc_act_node(img, a, x)->parent;
+        r->infer_root[i] = x < nn ? x : ACT_NONE;
+    }
     r->refs = 1;
     r->par = (struct act_par_s *)calloc(nc + 1, sizeof(*r->par));
     if (!r->par) { free(r); return NULL; }
@@ -1075,12 +1092,19 @@ static int act_node_live(const zbc_image_t *img, const zbc_act *a,
 static int act_in_force(const zbc_image_t *img, const zbc_act *a, const zbc_actrun_t *r,
                         const zbc_actcon *c, uint32_t cur, uint32_t cur_site) {
     const uint32_t *ns = zbc_act_list(img, c->node0);
+    /* pyvm gates(): a constraint over an inferred subtree is off until its
+     * inferred node is turned on (M9a3) */
+    if (c->owner < a->n_nodes && r->infer_root[c->owner] != ACT_NONE
+            && !r->infer_on[r->infer_root[c->owner]]) return 0;
+    for (uint32_t k = 0; k < c->n_nodes; k++)
+        if (ns[k] < a->n_nodes && r->infer_root[ns[k]] != ACT_NONE
+                && !r->infer_on[r->infer_root[ns[k]]]) return 0;
     for (uint32_t k = 0; k < c->n_nodes; k++)
         if (!act_node_live(img, a, r, ns[k])) return 0;   /* vacuously satisfied */
     if (!(a->flags & 1u))
         for (uint32_t k = 0; k < c->n_nodes; k++)
             if (ns[k] != cur && !r->committed[ns[k]]) return 0;   /* no lookahead */
-    if (c->kind == 4) return 0;   /* INFER: this engine runs no inferred node (M9a3; M14) */
+    if (c->kind == 4) return 1;   /* INFER: its node runs (checked above) */
     if (c->kind == 5) return 0;   /* FLOW: this engine makes no flow tie (pssc cut-points step 6) */
     if (c->kind == 6) return 0;   /* IF_BLOCKED: no branch is blocked where nothing is inferred (3d2) */
     if (c->kind == 0 || c->kind == 3) return act_node_live(img, a, r, c->owner);
