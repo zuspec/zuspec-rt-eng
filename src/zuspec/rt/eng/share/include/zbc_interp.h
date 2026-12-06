@@ -190,6 +190,11 @@ typedef struct zbc_yield_s {
     uint32_t  err_cone;
     uint32_t  err_nen;
     uint32_t  err_en[ZBC_CALL_MAX_ARGS + ZBC_SOLVE_MAX_INPUTS];
+    /* ... or a parallel whose branch cannot lock (G3): its scope (else
+     * 0xFFFFFFFF), the branch and the node probed, with err_act above. */
+    uint32_t  err_par;
+    uint32_t  err_par_branch;
+    uint32_t  err_par_node;
     /* 1: that unsat cone holds INFER constraints, which this engine never
      * puts in force (no inferred node runs until M14): pyvm may well solve
      * it by inferring an action, so the failure is the engine's, not the
