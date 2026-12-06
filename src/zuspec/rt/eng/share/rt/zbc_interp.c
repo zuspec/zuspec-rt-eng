@@ -1595,6 +1595,7 @@ out:
  * 27: an earlier branch may have drawn the instance its constraints need),
  * up to 2n+1 orders; ZBC_ERR_SOLVE_UNSAT: one that finds nothing when
  * probed first locks more than is left. */
+static void note_par_unsat(interp_locals_t *L, uint32_t scope, uint32_t branch, uint32_t node);
 static int act_footprints(interp_locals_t *L, uint32_t scope, uint64_t seed) {
     const zbc_image_t *img = L->img;
     const zbc_act *a = L->act;
@@ -1632,6 +1633,7 @@ static int act_footprints(interp_locals_t *L, uint32_t scope, uint64_t seed) {
     for (uint32_t bi = 0; bi < P->nbr; bi++) border[bi] = bi;
     for (uint32_t attempt = 0, tries = 2 * P->nbr + 1;; attempt++) {
         int32_t failed = -1;
+        uint32_t failed_node = ACT_NONE;
         uint64_t aseed = seed + (uint64_t)attempt * P->nbr;
         memset(P->fp, 0, (size_t)P->nbr * np * sizeof(uint64_t));
         memset(reserved, 0, (np + 1) * sizeof(uint64_t));
@@ -1650,7 +1652,7 @@ static int act_footprints(interp_locals_t *L, uint32_t scope, uint64_t seed) {
                 taken[ci] = 1;
                 int pr = act_probe(L, P, x, bi, branch_of, reserved, done, aseed + bi, vals);
                 if (pr < 0) goto out;
-                if (pr == 0) { failed = (int32_t)bi; break; }
+                if (pr == 0) { failed = (int32_t)bi; failed_node = x; break; }
                 const zbc_actcone *cone = zbc_act_cone(img, a, ci);
                 for (uint32_t y = 0; y < nn; y++) {
                     if (!act_node_in(img, a, key, y) || !act_node_locks(img, a, y, ACT_NONE)
@@ -1674,6 +1676,7 @@ static int act_footprints(interp_locals_t *L, uint32_t scope, uint64_t seed) {
         if (failed < 0) break;
         if (attempt + 1 == tries || border[0] == (uint32_t)failed) {
             rc = ZBC_ERR_SOLVE_UNSAT;
+            note_par_unsat(L, scope, (uint32_t)failed, failed_node);
             goto out;
         }
         uint32_t k = 0;
@@ -1922,6 +1925,17 @@ static void act_release(zbc_actrun_t *r, uint32_t node) {
         if (r->cl[j].at < h->at) r->cl[j].at = h->at;
         r->cl[k] = r->cl[--r->n_cl];
     }
+}
+
+/* G3: the branch of parallel `scope` whose probe of `node` found nothing, for
+ * the host to say why (pssc explain_unsat, as pyvm's _footprints). */
+static void note_par_unsat(interp_locals_t *L, uint32_t scope, uint32_t branch, uint32_t node) {
+    if (!L->run || L->run->status != ZBC_OK || !L->host || !L->host->yield || !L->act) return;
+    zbc_yield_t *y = L->host->yield;
+    y->err_act = L->act->coro;
+    y->err_par = scope;
+    y->err_par_branch = branch;
+    y->err_par_node = node;
 }
 
 static void note_cone_unsat(interp_locals_t *L, uint32_t ci, const uint8_t *en, uint32_t nc,

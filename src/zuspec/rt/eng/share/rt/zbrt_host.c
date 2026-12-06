@@ -218,6 +218,7 @@ static void call_host(zbrt_t *e, zbc_host_t *host, zbc_yield_t *y) {
     y->err_coro = 0xFFFFFFFFu;
     y->err_solve = 0xFFFFFFFFu;
     y->err_act = 0xFFFFFFFFu;
+    y->err_par = 0xFFFFFFFFu;
     host->yield = y;
     host->bound = e->bound;
     host->stims = &e->stims;
@@ -3473,6 +3474,10 @@ static void set_call_err(zbrt_call_t *h) {
                                   (unsigned)h->yield.err_pin_var[i],
                                   (long long)h->yield.err_pin_val[i]);
         snprintf(solve + n, sizeof(solve) - n, "]");
+    } else if (h->yield.err_par != 0xFFFFFFFFu) {
+        snprintf(solve, sizeof(solve), ",\"act\":%u,\"par\":%u,\"branch\":%u,\"node\":%u",
+                 (unsigned)h->yield.err_act, (unsigned)h->yield.err_par,
+                 (unsigned)h->yield.err_par_branch, (unsigned)h->yield.err_par_node);
     } else if (h->yield.err_act != 0xFFFFFFFFu) {
         size_t n = (size_t)snprintf(solve, sizeof(solve), ",\"act\":%u,\"cone\":%u,\"enabled\":[",
                                     (unsigned)h->yield.err_act, (unsigned)h->yield.err_cone);
