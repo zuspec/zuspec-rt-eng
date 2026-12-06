@@ -1806,6 +1806,92 @@ static void act_bpicked(zbc_actrun_t *r, struct act_bobj_s *o) {
     o->pos = pos;
 }
 
+/* act_solve: run inferred node r->infer_run first, then solve again (M9a3). */
+#define ACT_INFER_RUN 1
+#define ACT_INFER_DEPTH 8   /* pyvm infer.MAX_DEPTH */
+
+/* The pick listing node `q`'s inferred producers: its own, else (a hidden
+ * node, whose producers pyvm draws from shape templates) that of the
+ * consumer it was inferred for, up the chain; NULL when there is none. */
+static const zbc_actpick *act_shape_pick(interp_locals_t *L, uint32_t q) {
+    const zbc_image_t *img = L->img;
+    const zbc_act *a = L->act;
+    for (uint32_t d = 0; q < a->n_nodes && d <= ACT_INFER_DEPTH; d++) {
+        const zbc_actnode *n = zbc_act_node(img, a, q);
+        if (!n->n_picks) return NULL;
+        const zbc_actpick *pk = &img->actpicks[n->pick0];
+        if (pk->n_infer) return pk;
+        if (n->infer0 == ACT_NONE) return NULL;
+        q = zbc_act_list(img, n->infer0)[0];
+    }
+    return NULL;
+}
+
+/* The fewest inferred producers a run of node `q` needs before it (0: it
+ * reads no buffer); ACT_INFER_DEPTH when none is found. Stands in for
+ * pyvm's level growth (shortest chains first). */
+static uint32_t act_shape_depth(interp_locals_t *L, uint32_t q, uint32_t lvl) {
+    if (!zbc_act_node(L->img, L->act, q)->n_picks) return 0;
+    const zbc_actpick *pk = act_shape_pick(L, q);
+    if (!pk || lvl >= ACT_INFER_DEPTH) return ACT_INFER_DEPTH;
+    const uint32_t *b = zbc_act_list(L->img, pk->infer0);
+    uint32_t best = ACT_INFER_DEPTH;
+    for (uint32_t g = 0, i = 0; g < pk->n_infer; g++, i += 2 + b[i + 1])
+        for (uint32_t x = 0; x < b[i + 1]; x++) {
+            uint32_t c = b[i + 2 + x];
+            if (c == q || c >= L->act->n_nodes) continue;
+            uint32_t d = 1 + act_shape_depth(L, c, lvl + 1);
+            if (d < best) best = d;
+        }
+    return best;
+}
+
+/* pyvm ShapeInfer.next: the next inferred producer of pick `pk` to run
+ * before its consumer L->node is solved again, among those not tried yet
+ * for this solve (the frame's instance's, if it has any): the shortest
+ * chains first, in an order drawn from `seed`; ACT_NONE when none is
+ * left. The producer solves unpinned; a chain grows as its own pick infers
+ * in turn. */
+static uint32_t act_shape_next(interp_locals_t *L, const zbc_actpick *pk, uint64_t seed) {
+    const zbc_act *a = L->act;
+    zbc_actrun_t *r = L->ar;
+    const uint32_t *b = zbc_act_list(L->img, pk->infer0);
+    uint32_t inst = ACT_NONE, nl = 0, i = 0;
+    for (uint32_t g = 0; g < pk->n_infer; g++) {
+        if (b[i] == L->comp) inst = L->comp;
+        i += 2 + b[i + 1];
+    }
+    uint32_t *left = (uint32_t *)calloc(2 * a->n_nodes + 2, sizeof(uint32_t));
+    if (!left) return ACT_NONE;
+    uint32_t *depth = left + a->n_nodes + 1;
+    i = 0;
+    for (uint32_t g = 0; g < pk->n_infer; g++) {
+        uint32_t gi = b[i], k = b[i + 1];
+        for (uint32_t x = 0; x < k; x++) {
+            uint32_t q = b[i + 2 + x];
+            if (q >= a->n_nodes || q == L->node) continue;
+            if (r->infer_tried[q]) r->infer_on[q] = 0;
+            else if ((inst == ACT_NONE || gi == inst) && nl < a->n_nodes) left[nl++] = q;
+        }
+        i += 2 + k;
+    }
+    zbc_mt_t g;
+    zbc_mt_seed(&g, seed);
+    for (uint32_t j = nl; j-- > 1;) {   /* random.Random(seed).shuffle */
+        uint32_t k = (uint32_t)zbc_mt_randrange(&g, 0, (uint64_t)j + 1), t = left[j];
+        left[j] = left[k];
+        left[k] = t;
+    }
+    uint32_t p = ACT_NONE, pd = ACT_INFER_DEPTH + 1;
+    for (uint32_t j = 0; j < nl; j++) {
+        depth[j] = act_shape_depth(L, left[j], 0);
+        if (depth[j] < pd) { pd = depth[j]; p = left[j]; }
+    }
+    if (p != ACT_NONE) r->infer_tried[p] = r->infer_on[p] = 1;
+    free(left);
+    return p;
+}
+
 /* pyvm Activation.solve's pick branch: a buffer input no bind connects
  * takes one of its pools' completed objects, tried least-consumed first in
  * an order drawn from `seed` (pyvm _candidates: random.Random(seed), a lazy
@@ -1886,9 +1972,17 @@ static int act_pick(interp_locals_t *L, uint32_t ci, const uint8_t *en,
         times = nxt + 1;
     }
     rc = ZBC_ERR_SOLVE_UNSAT;   /* no object output so far satisfies the input */
-    /* ... where pyvm would infer a producer (M9a3), which this engine does
-     * not run until M14: say so (zbrt_host.c). */
-    if (pk->n_infer && L->host && L->host->yield) L->host->yield->err_infer = 1;
+    /* ... so an inferred producer runs first (M9a3); none left: say so */
+    const zbc_actpick *spk = act_shape_pick(L, node);
+    if (spk) {
+        uint32_t p = act_shape_next(L, spk, seed);
+        if (p != ACT_NONE) {
+            r->infer_run = p;
+            rc = ACT_INFER_RUN;
+        } else if (L->host && L->host->yield) {
+            L->host->yield->err_infer = 1;
+        }
+    }
 out:
     free(pools); free(perm);
     return rc;
@@ -2289,9 +2383,6 @@ static void act_addr_release(zbc_actrun_t *r, uint32_t node, zbc_stims_t *st) {
     }
 }
 
-/* act_solve: run inferred node r->infer_run first, then solve again (M9a3). */
-#define ACT_INFER_RUN 1
-#define ACT_INFER_DEPTH 8   /* pyvm infer.MAX_DEPTH */
 
 /* Whether node `w`'s state writes write pool slot `s` (any instance's). */
 static int act_writes_slot(const zbc_image_t *img, const zbc_act *a, uint32_t w, uint32_t s) {
