@@ -732,6 +732,10 @@ typedef struct zbc_actrun_s {
     uint32_t *infer_root;
     uint8_t  *infer_on, *infer_tried;
     uint32_t  infer_run;
+    /* 3.1b (pyvm ShapeInfer.pins_for): the output values an inferred
+     * producer is pinned to, so its consumer accepts what it writes. */
+    struct act_bpin_s { uint32_t node, slot; uint64_t val; } *bpin;
+    uint32_t  n_bpin, cap_bpin;
 } zbc_actrun_t;
 
 static int act_slots_has(const struct act_slots_s *x, uint32_t slot) {
@@ -970,7 +974,7 @@ static void actrun_release(zbc_actrun_t *r) {
             free(r->par[i].key); free(r->par[i].shared); free(r->par[i].fp);
         }
         free(r->par);
-        free(r->bobj); free(r->bval); free(r->cl); free(r->ad);
+        free(r->bobj); free(r->bval); free(r->cl); free(r->ad); free(r->bpin);
         if (r->mm_state > 0) jfree(&r->mm);
         free(r->attr_held.s); free(r->attr_claimed.s); free(r);
     }
@@ -1810,6 +1814,160 @@ static void act_bpicked(zbc_actrun_t *r, struct act_bobj_s *o) {
 #define ACT_INFER_RUN 1
 #define ACT_INFER_DEPTH 8   /* pyvm infer.MAX_DEPTH */
 
+static uint32_t act_pool_for(const zbc_image_t *img, uint32_t l0, uint32_t n,
+                             uint32_t comp);
+
+/* A solve of cone `ci` under constraints `en` and the pins, with no
+ * effect on the run (the probes of act_shape_probe). */
+static int act_cone_try(interp_locals_t *L, uint32_t ci, const uint8_t *en,
+                        const uint32_t *pin_var, const int64_t *pin_val, uint32_t npin,
+                        uint64_t seed, int64_t *vals) {
+    const zbc_image_t *img = L->img;
+    const zbc_actcone *cone = zbc_act_cone(img, L->act, ci);
+    const void **adds = (const void **)calloc(cone->n_cons + 2, sizeof(void *));
+    if (!adds) return ZBC_SOLVER_FAIL;
+    uint32_t nadd = 0;
+    for (uint32_t i = 0; i < cone->n_cons; i++)
+        if (en[i]) adds[nadd++] = zbc_act_blob(img, zbc_act_con(img, cone->con0 + i)->blob_off);
+    if (L->ar->apart && ci == act_cone_of(img, L->act, L->node)) adds[nadd++] = L->ar->apart;
+    int sr = zbc_solver_cone(zbc_act_blob(img, cone->base_off), adds, nadd,
+                             pin_var, pin_val, npin, seed, vals, cone->n_vars);
+    free(adds);
+    return sr;
+}
+
+/* The value node `node`'s slot `slot` is pinned to for its producer's
+ * consumer (act_shape_probe), if any. */
+static int act_bpin(const zbc_actrun_t *r, uint32_t node, uint32_t slot, uint64_t *out) {
+    for (uint32_t i = 0; i < r->n_bpin; i++)
+        if (r->bpin[i].node == node && r->bpin[i].slot == slot) { *out = r->bpin[i].val; return 1; }
+    return 0;
+}
+
+static int act_bpin_add(zbc_actrun_t *r, uint32_t node, uint32_t slot, uint64_t val) {
+    if (r->n_bpin == r->cap_bpin) {
+        uint32_t c = r->cap_bpin ? 2 * r->cap_bpin : 8;
+        void *p = realloc(r->bpin, c * sizeof(*r->bpin));
+        if (!p) return 0;
+        r->bpin = p; r->cap_bpin = c;
+    }
+    r->bpin[r->n_bpin].node = node; r->bpin[r->n_bpin].slot = slot;
+    r->bpin[r->n_bpin++].val = val;
+    return 1;
+}
+
+#define ACT_PROBE_TRIES 8
+
+/* pyvm arranges producer and consumer in one solve; here, for a few seeds
+ * from `seed`, the consumer L->node's pick `pk` (cone `ci`, constraints
+ * `en`, pins [0..npin)) is solved with its input free, a run of hidden
+ * node `q` is solved with as many of its output fields pinned to that
+ * input as it allows (field order), and the consumer is solved again with
+ * q's output as its input. 1: accepted, q's output values are kept
+ * as its pins (r->bpin); 0: no try was accepted; -1: q cannot be probed
+ * (it then runs unpinned). */
+static int act_shape_probe(interp_locals_t *L, uint32_t q, const zbc_actpick *pk,
+                           uint32_t ci, const uint8_t *en, uint32_t *pin_var,
+                           int64_t *pin_val, uint32_t npin, uint64_t seed) {
+    const zbc_image_t *img = L->img;
+    const zbc_act *a = L->act;
+    zbc_actrun_t *r = L->ar;
+    uint32_t cq = act_cone_of(img, a, q);
+    if (cq == ACT_NONE) return -1;
+    const zbc_actnode *n = zbc_act_node(img, a, q);
+    const uint32_t *pp = zbc_act_list(img, pk->pool0), *ps = zbc_act_list(img, pk->slot0);
+    const zbc_actwrite *w = NULL;
+    uint32_t pid = ACT_NONE;
+    for (uint32_t k = 0; k < n->n_bwrites && !w; k++) {
+        const zbc_actwrite *x = zbc_act_write(img, n->bwrite0 + k);
+        uint32_t p = act_pool_for(img, x->pool0, x->n_pools, L->comp);
+        for (uint32_t j = 0; j < pk->n_pools; j++)
+            if (pp[2 * j + 1] == p) { w = x; pid = p; break; }
+    }
+    if (!w) return -1;
+    const uint32_t *src = zbc_act_list(img, w->src0);
+    const zbc_actcone *qc = zbc_act_cone(img, a, cq), *cc = zbc_act_cone(img, a, ci);
+    uint32_t nq = qc->n_vars;
+    uint8_t *qen = (uint8_t *)calloc(qc->n_cons + 1, 1);
+    uint32_t *qvar = (uint32_t *)calloc(nq + w->n_src + 1, sizeof(uint32_t));
+    int64_t *qval = (int64_t *)calloc(nq + w->n_src + 1, sizeof(int64_t));
+    int64_t *qsol = (int64_t *)calloc(nq + 1, sizeof(int64_t));
+    int64_t *csol = (int64_t *)calloc(cc->n_vars + 1, sizeof(int64_t));
+    uint32_t *at = (uint32_t *)calloc(w->n_src + 1, sizeof(uint32_t));
+    int rc = -1;
+    if (!qen || !qvar || !qval || !qsol || !csol || !at) goto out;
+    uint8_t on = r->infer_on[q];
+    r->infer_on[q] = 1;
+    for (uint32_t i = 0; i < qc->n_cons; i++)
+        qen[i] = (uint8_t)act_in_force(img, a, r, zbc_act_con(img, qc->con0 + i), q, r->site_of[q]);
+    uint32_t nqp = 0;
+    for (uint32_t i = 0; i < nq; i++) {
+        const zbc_actvar *v = zbc_act_var(img, qc->var0 + i);
+        uint64_t pv;
+        if (v->slot < L->obj->n && act_pin(L, v, q, 0, &pv)) {
+            qvar[nqp] = i;
+            qval[nqp++] = act_domain_value(pv, v);
+        }
+    }
+    r->infer_on[q] = on;
+    /* q's cone var of each output slot */
+    for (uint32_t s = 0; s < w->n_src; s++) {
+        at[s] = ACT_NONE;
+        for (uint32_t i = 0; i < nq; i++) {
+            const zbc_actvar *v = zbc_act_var(img, qc->var0 + i);
+            if (v->node == q && v->slot == src[s]) { at[s] = i; break; }
+        }
+    }
+    uint32_t sel = ACT_NONE;
+    for (uint32_t i = 0; i < cc->n_vars; i++) {
+        const zbc_actvar *v = zbc_act_var(img, cc->var0 + i);
+        if (v->node == L->node && v->slot == pk->sel_slot) sel = i;
+    }
+    if (sel == ACT_NONE) goto out;
+    rc = 0;
+    for (uint32_t t = 0; t < ACT_PROBE_TRIES && rc == 0; t++) {
+        uint64_t sd = seed * 31 + 7 * t + q;
+        uint32_t m = npin;
+        pin_var[m] = sel;
+        pin_val[m++] = act_domain_value(pid, zbc_act_var(img, cc->var0 + sel));
+        if (act_cone_try(L, ci, en, pin_var, pin_val, m, sd, csol) != ZBC_SOLVER_OK) continue;
+        uint32_t nk = nqp;
+        for (uint32_t s = 0; s < pk->n_slots && s < w->n_src; s++) {
+            if (at[s] == ACT_NONE) continue;
+            for (uint32_t i = 0; i < cc->n_vars; i++) {
+                const zbc_actvar *v = zbc_act_var(img, cc->var0 + i);
+                if (v->node == L->node && v->slot == ps[s]) {
+                    qvar[nk] = at[s];
+                    qval[nk] = act_domain_value((uint64_t)csol[i], zbc_act_var(img, qc->var0 + at[s]));
+                    if (act_cone_try(L, cq, qen, qvar, qval, nk + 1, sd, qsol) == ZBC_SOLVER_OK) nk++;
+                    break;
+                }
+            }
+        }
+        int sr = act_cone_try(L, cq, qen, qvar, qval, nk, sd, qsol);
+        if (sr == ZBC_SOLVER_UNSAT && nk == nqp) { rc = -1; break; }
+        if (sr != ZBC_SOLVER_OK) continue;
+        for (uint32_t s = 0; s < pk->n_slots && s < w->n_src; s++) {
+            if (at[s] == ACT_NONE) continue;
+            for (uint32_t i = 0; i < cc->n_vars; i++) {
+                const zbc_actvar *v = zbc_act_var(img, cc->var0 + i);
+                if (v->node == L->node && v->slot == ps[s]) {
+                    pin_var[m] = i;
+                    pin_val[m++] = act_domain_value((uint64_t)qsol[at[s]], v);
+                    break;
+                }
+            }
+        }
+        if (act_cone_try(L, ci, en, pin_var, pin_val, m, seed, csol) != ZBC_SOLVER_OK) continue;
+        for (uint32_t s = 0; s < w->n_src; s++)
+            if (at[s] != ACT_NONE && !act_bpin_add(r, q, src[s], (uint64_t)qsol[at[s]])) { rc = -1; goto out; }
+        rc = 1;
+    }
+out:
+    free(qen); free(qvar); free(qval); free(qsol); free(csol); free(at);
+    return rc;
+}
+
 /* The pick listing node `q`'s inferred producers: its own, else (a hidden
  * node, whose producers pyvm draws from shape templates) that of the
  * consumer it was inferred for, up the chain; NULL when there is none. */
@@ -1850,9 +2008,12 @@ static uint32_t act_shape_depth(interp_locals_t *L, uint32_t q, uint32_t lvl) {
  * before its consumer L->node is solved again, among those not tried yet
  * for this solve (the frame's instance's, if it has any): the shortest
  * chains first, in an order drawn from `seed`; ACT_NONE when none is
- * left. The producer solves unpinned; a chain grows as its own pick infers
- * in turn. */
-static uint32_t act_shape_next(interp_locals_t *L, const zbc_actpick *pk, uint64_t seed) {
+ * left. Each is probed first (act_shape_probe): one whose output the
+ * consumer's pick `cpk` cannot take is passed over; the one chosen runs
+ * with its output pinned. A chain grows as its own pick infers in turn. */
+static uint32_t act_shape_next(interp_locals_t *L, const zbc_actpick *pk, uint64_t seed,
+                               const zbc_actpick *cpk, uint32_t ci, const uint8_t *en,
+                               uint32_t *pin_var, int64_t *pin_val, uint32_t npin) {
     const zbc_act *a = L->act;
     zbc_actrun_t *r = L->ar;
     const uint32_t *b = zbc_act_list(L->img, pk->infer0);
@@ -1882,10 +2043,19 @@ static uint32_t act_shape_next(interp_locals_t *L, const zbc_actpick *pk, uint64
         left[j] = left[k];
         left[k] = t;
     }
-    uint32_t p = ACT_NONE, pd = ACT_INFER_DEPTH + 1;
-    for (uint32_t j = 0; j < nl; j++) {
-        depth[j] = act_shape_depth(L, left[j], 0);
-        if (depth[j] < pd) { pd = depth[j]; p = left[j]; }
+    for (uint32_t j = 0; j < nl; j++) depth[j] = act_shape_depth(L, left[j], 0);
+    uint32_t p = ACT_NONE;
+    for (;;) {
+        uint32_t bj = ACT_NONE, pd = ACT_INFER_DEPTH + 1;
+        for (uint32_t j = 0; j < nl; j++)
+            if (left[j] != ACT_NONE && depth[j] < pd) { pd = depth[j]; bj = j; }
+        if (bj == ACT_NONE) break;
+        uint32_t q = left[bj];
+        left[bj] = ACT_NONE;   /* passed over: not tried, another consumer may take it */
+        if (act_shape_probe(L, q, cpk, ci, en, pin_var, pin_val, npin, seed)) {
+            p = q;
+            break;
+        }
     }
     if (p != ACT_NONE) r->infer_tried[p] = r->infer_on[p] = 1;
     free(left);
@@ -1975,7 +2145,7 @@ static int act_pick(interp_locals_t *L, uint32_t ci, const uint8_t *en,
     /* ... so an inferred producer runs first (M9a3); none left: say so */
     const zbc_actpick *spk = act_shape_pick(L, node);
     if (spk) {
-        uint32_t p = act_shape_next(L, spk, seed);
+        uint32_t p = act_shape_next(L, spk, seed, pk, ci, en, pin_var, pin_val, npin);
         if (p != ACT_NONE) {
             r->infer_run = p;
             rc = ACT_INFER_RUN;
@@ -2590,7 +2760,8 @@ static int act_solve(interp_locals_t *L, uint32_t ci, uint64_t seed) {
     for (uint32_t i = 0; i < nv; i++) {
         const zbc_actvar *v = zbc_act_var(img, cone->var0 + i);
         if (v->slot >= L->obj->n) { rc = ZBC_ERR_OOB_FIELD; goto out; }
-        if (act_pin(L, v, node, 0, &pv[i])) {
+        if (act_pin(L, v, node, 0, &pv[i])
+                || (v->node == node && act_bpin(r, node, v->slot, &pv[i]))) {
             pinned[i] = 1;
             pin_var[npin] = i;
             pin_val[npin++] = act_domain_value(pv[i], v);
@@ -2648,6 +2819,9 @@ committed:
         if (i0 != ACT_NONE && zbc_act_list(img, i0)[0] == node)
             r->infer_tried[q] = r->infer_on[q] = 0;
     }
+    for (uint32_t i = 0; i < r->n_bpin;)   /* its pins are spent */
+        if (r->bpin[i].node == node) r->bpin[i] = r->bpin[--r->n_bpin];
+        else i++;
     if (node == 0) {
         /* The root's solve chose each state pool's initial object. */
         for (uint32_t p = 0; p < a->n_pools; p++) {
