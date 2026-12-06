@@ -279,6 +279,14 @@ int           zbrt_notify(zbrt_t *e, uint32_t kind, uint32_t id, uint64_t value)
  * the root component (NULL or "": none). ZBRT_E_ARGS: no such entry. */
 int           zbrt_set_irq(zbrt_t *e, const char *entry);
 
+/* Call `fn(ud, irq, seq)` when an interrupt handler started by an N_IRQ
+ * notification returns (NULL: none). `seq` counts the handlers the engine
+ * has started, from 1, in the order of their notifications; one still
+ * running when its call ends is never reported. pyvm HostCall.on_done of
+ * the handler call ctx.raise_irq returns. */
+typedef void (*zbrt_irq_done_f)(void *ud, uint32_t irq, uint64_t seq);
+void          zbrt_on_irq_done(zbrt_t *e, zbrt_irq_done_f fn, void *ud);
+
 /* Bind (on != 0) or unbind coroutine `coro`: from the next call on, each
  * CALL of it is a user-API request with `bound` set that the host answers with
  * the function's result (zbrt_complete), in place of its body.
