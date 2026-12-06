@@ -1501,6 +1501,90 @@ out:
     return rc;
 }
 
+/* pyvm Activation._unsat_blocked (bug 19; select_blocked's G4 part): select
+ * branch `scope` is not a candidate when a traversal in it has no values
+ * with the constraints in force once the branch is entered. Probed as if
+ * entered (act_enter_scope: its traversals reset, values committed before
+ * the select pinned); everything is put back. A traversal that picks a
+ * buffer object or claims addresses is left to its own solve. 1: blocked;
+ * 0: may be chosen; -1 on an error. Not yet: pyvm's _blocked (inference,
+ * 3.1), _starves (bug 26) and its 4h lookahead to traversals after it. */
+static const uint32_t *act_addr_quads(const zbc_image_t *img, const zbc_actnode *n);
+static int act_select_blocked(interp_locals_t *L, uint32_t scope) {
+    const zbc_image_t *img = L->img;
+    const zbc_act *a = L->act;
+    zbc_actrun_t *r = L->ar;
+    if (scope >= a->n_scopes || zbc_act_scope(img, a, scope)->kind != ACT_KIND_SELECT_BRANCH)
+        return 0;
+    uint32_t nn = a->n_nodes, nsc = a->n_scopes, nst = a->n_sites;
+    uint8_t *b8 = (uint8_t *)malloc(3 * (size_t)nn + nst + nsc + 1);
+    uint32_t *b32 = (uint32_t *)malloc(((size_t)nn + nsc + r->attr_held.n + 1) * sizeof(uint32_t));
+    int rc = -1;
+    if (!b8 || !b32) goto out;
+    memcpy(b8, r->committed, nn); memcpy(b8 + nn, r->started, nn);
+    memcpy(b8 + 2 * nn, r->fired, nst); memcpy(b8 + 2 * nn + nst, r->entered, nsc);
+    memcpy(b32, r->by_site, nn * sizeof(uint32_t));
+    memcpy(b32 + nn, r->entered_at, nsc * sizeof(uint32_t));
+    memcpy(b32 + nn + nsc, r->attr_held.s, r->attr_held.n * sizeof(uint32_t));
+    uint32_t clock = r->clock, held_n = r->attr_held.n;
+    act_enter_scope(img, a, r, scope);
+    rc = 0;
+    for (uint32_t s = 0; s < nst && rc == 0; s++) {
+        const zbc_actsite *st = zbc_act_site(img, a, s);
+        if (st->scope == ACT_NONE || (st->scope != scope && !act_nested(img, a, scope, st->scope))
+                || !act_scope_live(img, a, r, st->scope))
+            continue;
+        uint32_t member = st->target, dup = 0;
+        for (uint32_t s2 = 0; s2 < s && !dup; s2++)
+            dup = zbc_act_site(img, a, s2)->target == member
+                && zbc_act_site(img, a, s2)->scope != ACT_NONE
+                && (zbc_act_site(img, a, s2)->scope == scope
+                    || act_nested(img, a, scope, zbc_act_site(img, a, s2)->scope));
+        uint32_t ci = act_cone_of(img, a, member);
+        const zbc_actnode *n = zbc_act_node(img, a, member);
+        if (dup || ci == ACT_NONE || n->n_picks || act_addr_quads(img, n)) continue;
+        const zbc_actcone *cone = zbc_act_cone(img, a, ci);
+        uint32_t nv = cone->n_vars, nc = cone->n_cons, npin = 0, nadd = 0;
+        uint8_t *en = (uint8_t *)calloc(nc + 1, 1);
+        uint32_t *pin_var = (uint32_t *)calloc(nv + 1, sizeof(uint32_t));
+        int64_t *pin_val = (int64_t *)calloc(nv + 1, sizeof(int64_t));
+        int64_t *vals = (int64_t *)calloc(nv + 1, sizeof(int64_t));
+        const void **adds = (const void **)calloc(nc + 2, sizeof(void *));
+        rc = -1;
+        if (en && pin_var && pin_val && vals && adds) {
+            for (uint32_t i = 0; i < nc; i++)
+                en[i] = (uint8_t)act_in_force(img, a, r, zbc_act_con(img, cone->con0 + i), member, s);
+            for (uint32_t i = 0; i < nv; i++) {
+                const zbc_actvar *v = zbc_act_var(img, cone->var0 + i);
+                uint64_t pv = 0;
+                if (v->busy_pool != ACT_NONE) {
+                    if (r->committed[v->node]) continue;
+                    pv = act_busy(img, a, r, v->busy_pool, v->node, (v->flags & 4u) != 0);
+                } else if (!act_pin(L, v, member, 1, &pv)) continue;
+                pin_var[npin] = i;
+                pin_val[npin++] = act_domain_value(pv, v);
+            }
+            for (uint32_t i = 0; i < nc; i++)
+                if (en[i]) adds[nadd++] = zbc_act_blob(img, zbc_act_con(img, cone->con0 + i)->blob_off);
+            if (r->apart) adds[nadd++] = r->apart;
+            int sr = zbc_solver_cone(zbc_act_blob(img, cone->base_off), adds, nadd,
+                                     pin_var, pin_val, npin, 0, vals, nv);
+            rc = sr == ZBC_SOLVER_OK ? 0 : sr == ZBC_SOLVER_UNSAT ? 1 : -1;
+        }
+        free(en); free(pin_var); free(pin_val); free(vals); free(adds);
+    }
+    memcpy(r->committed, b8, nn); memcpy(r->started, b8 + nn, nn);
+    memcpy(r->fired, b8 + 2 * nn, nst); memcpy(r->entered, b8 + 2 * nn + nst, nsc);
+    memcpy(r->by_site, b32, nn * sizeof(uint32_t));
+    memcpy(r->entered_at, b32 + nn, nsc * sizeof(uint32_t));
+    memcpy(r->attr_held.s, b32 + nn + nsc, held_n * sizeof(uint32_t));
+    r->attr_held.n = held_n;
+    r->clock = clock;
+out:
+    free(b8); free(b32);
+    return rc;
+}
+
 /* pyvm Activation._footprints: choose each branch of parallel `scope` the
  * instances of the shared pools its locks may take, disjoint from the other
  * branches'. Each branch's probes (per cone, its shallowest node whose cone
@@ -3726,8 +3810,14 @@ resume:
 
             /* Total weight over eligible branches (unguarded, or guard reg != 0),
              * in declaration order -- the cumulative order the draw walks. */
+            /* pyvm _op_select (M9a7c): a branch whose block can't be entered
+             * now (act_select_blocked; its first SCOPE_ENTER names it) is not
+             * eligible either. The probe draws no seed. */
             uint64_t total = 0;
-            uint32_t eligible = 0;
+            uint32_t eligible = 0, nblocked = 0, sb = ACT_NONE;
+            if (L->ar && L->obj && L->node < L->act->n_nodes)
+                sb = act_scope_base(L->img, L->act, L->node);
+            uint64_t blocked = 0;          /* bit i: branch i (the first 64) */
             for (uint32_t i = 0; i < nb; i++) {
                 uint32_t g = guards[i];
                 if (g != 0xFFFFFFFFu) {
@@ -3736,9 +3826,23 @@ resume:
                     }
                     if (L->regs[g] == 0) continue;   /* guard false -> not eligible */
                 }
-                total += weights[i];
                 eligible++;
+                if (sb != ACT_NONE && i < 64 && branches[i] < L->img->coro_count) {
+                    const zbc_coro *bc = &L->img->coros[branches[i]];
+                    for (uint32_t k = 0; k < bc->code_count; k++) {
+                        const zbc_instr *bi = &L->img->code[bc->code_start + k];
+                        if (bi->op != ZBC_OP_SCOPE_ENTER) continue;
+                        int brc = act_select_blocked(L, sb + (uint32_t)bi->imm);
+                        if (brc < 0) return halt(thread, L, ZBC_ERR_SOLVE_FAIL, in->op, 0);
+                        if (brc) { blocked |= 1ull << i; nblocked++; }
+                        break;
+                    }
+                    if (blocked >> i & 1) continue;
+                }
+                total += weights[i];
             }
+            if (nblocked && nblocked == eligible && !(sel->flags & ZBC_SEL_ALLOW_NONE))
+                return halt(thread, L, ZBC_ERR_SELECT_NONE, in->op, 0);
 
             if (eligible == 0 || total == 0) {
                 if (sel->flags & ZBC_SEL_ALLOW_NONE) {
@@ -3756,6 +3860,7 @@ resume:
             for (uint32_t i = 0; i < nb; i++) {
                 uint32_t g = guards[i];
                 if (g != 0xFFFFFFFFu && L->regs[g] == 0) continue;
+                if (i < 64 && (blocked >> i & 1)) continue;
                 acc += weights[i];
                 if (draw < acc) { chosen = i; break; }
             }
