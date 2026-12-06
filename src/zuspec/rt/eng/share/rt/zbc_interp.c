@@ -213,7 +213,7 @@ static void ev_message(interp_locals_t *L, int sev, uint64_t lvl, const char *tx
 }
 
 /* `access` of the memory builtin at L's pc, once it is answered; the REG
- * table names the register (root instance only, as zbrt_host does). */
+ * table names the register, relative to the frame's instance. */
 static void ev_access(interp_locals_t *L, int is_write, uint32_t nbytes,
                       uint64_t addr, uint64_t data) {
     zbc_ev_sink_t *s = L->host->events;
@@ -231,7 +231,11 @@ static void ev_access(interp_locals_t *L, int is_write, uint32_t nbytes,
     zbc_ev_uint(s, addr);
     zbc_ev_key(s, "data");
     zbc_ev_uint(s, data);
-    if (has_reg) { zbc_ev_key(s, "reg_id"); zbc_ev_uint(s, re->inst); }
+    if (has_reg) {
+        /* relative to the frame's instance, as pyvm's frame.comp + rel */
+        zbc_ev_key(s, "reg_id");
+        zbc_ev_uint(s, re->inst + (L->comp != 0xFFFFFFFFu ? L->comp : 0u));
+    }
     if (disc) { zbc_ev_key(s, "discarded"); zbc_ev_bool(s, 1); }
     zbc_ev_end(s);
 }
@@ -3488,6 +3492,7 @@ resume:
                         y->thread = thread;
                         y->frame = L;
                         y->executor = L->executor;
+                        y->comp = L->comp;
                         y->pc = L->coro->code_start + L->pc;
                         y->state = ZBC_YIELD_PENDING;
                         /* A6a2: a linked handler answers a non-blocking
@@ -3881,6 +3886,7 @@ resume:
                     y->thread = thread;
                     y->frame = L;
                     y->executor = L->executor;
+                    y->comp = L->comp;
                     y->pc = L->coro->code_start + L->pc;
                     y->state = ZBC_YIELD_PENDING;
                 }

@@ -168,6 +168,8 @@ typedef struct zbc_yield_s {
     const void *frame;    /* the frame whose IMPORT is answered */
     uint32_t  executor;   /* F5.4a: the requesting frame's EXEC row (0xFFFFFFFF: none) */
     uint32_t  pc;         /* the IMPORT's global CODE index (REG side table) */
+    uint32_t  comp;       /* the frame's component instance (0xFFFFFFFF: none);
+                           * a REG entry's `inst` is relative to it */
     int       wait_time;  /* the host waits on time (WAIT) */
     uint64_t  delay;      /* WAIT: ticks to the next timed batch */
     int       wait_event; /* the host may notify (WAIT on EVENT) */
