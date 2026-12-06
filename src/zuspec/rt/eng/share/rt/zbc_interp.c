@@ -1442,11 +1442,12 @@ static uint32_t act_instance_of(const interp_locals_t *L, const zbc_actcone *con
 }
 
 /* pyvm Activation._probe: solve `member`'s cone as branch `bi` of parallel
- * `P` would traverse it, writing nothing. 1 and every variable's value in
- * `vals`; 0 if there is none; -1 on an error. */
+ * `P` would traverse it, writing nothing; `done[j]`: branch j is probed
+ * already. 1 and every variable's value in `vals`; 0 if there is none; -1
+ * on an error. */
 static int act_probe(interp_locals_t *L, const struct act_par_s *P, uint32_t member,
                      uint32_t bi, const int32_t *branch_of, const uint64_t *reserved,
-                     uint64_t seed, int64_t *vals) {
+                     const uint8_t *done, uint64_t seed, int64_t *vals) {
     const zbc_image_t *img = L->img;
     const zbc_act *a = L->act;
     zbc_actrun_t *r = L->ar;
@@ -1484,7 +1485,7 @@ static int act_probe(interp_locals_t *L, const struct act_par_s *P, uint32_t mem
             uint32_t pid = v->busy_pool;
             int32_t j = branch_of[v->node];
             if (pid < np && P->shared[pid])
-                pv = (j >= 0 && (uint32_t)j < bi)
+                pv = (j >= 0 && (uint32_t)j != bi && done[j])
                     ? act_pool_full(img, a, pid) & ~P->fp[(uint32_t)j * np + pid] : reserved[pid];
             pv |= act_busy(img, a, r, pid, v->node, (v->flags & 4u) != 0);
         } else if (!act_pin(L, v, member, 1, &pv)) continue;
@@ -1590,7 +1591,10 @@ out:
  * branches'. Each branch's probes (per cone, its shallowest node whose cone
  * holds a locker of the branch) reserve what one traversal needs; the rest
  * are dealt at random (MT19937 seeded `seed`) among the branches using the
- * pool. ZBC_ERR_SOLVE_UNSAT: a branch locks more than is left. */
+ * pool. A branch whose probe finds nothing is probed first next time (bug
+ * 27: an earlier branch may have drawn the instance its constraints need),
+ * up to 2n+1 orders; ZBC_ERR_SOLVE_UNSAT: one that finds nothing when
+ * probed first locks more than is left. */
 static int act_footprints(interp_locals_t *L, uint32_t scope, uint64_t seed) {
     const zbc_image_t *img = L->img;
     const zbc_act *a = L->act;
@@ -1604,10 +1608,10 @@ static int act_footprints(interp_locals_t *L, uint32_t scope, uint64_t seed) {
     uint32_t *order = (uint32_t *)calloc(2 * nn + 1, sizeof(uint32_t)), *depth = order + nn;
     uint8_t *taken = (uint8_t *)calloc(a->n_cones + 1, 1);
     int64_t *vals = (int64_t *)calloc(nvmax + 1, sizeof(int64_t));
-    uint32_t *users = (uint32_t *)calloc(P->nbr + 1, sizeof(uint32_t));
+    uint32_t *users = (uint32_t *)calloc(2 * P->nbr + 1, sizeof(uint32_t)), *border = users + P->nbr;
+    uint8_t *done = (uint8_t *)calloc(P->nbr + 1, 1);
     int rc = ZBC_ERR_SOLVE_FAIL;
-    if (!reserved || !branch_of || !order || !taken || !vals || !users) goto out;
-    memset(P->fp, 0, (size_t)P->nbr * np * sizeof(uint64_t));
+    if (!reserved || !branch_of || !order || !taken || !vals || !users || !done) goto out;
     /* Nodes shallowest first (pyvm sorts by depth; ties by id here). */
     for (uint32_t x = 0; x < nn; x++) {
         branch_of[x] = -1;
@@ -1623,39 +1627,59 @@ static int act_footprints(interp_locals_t *L, uint32_t scope, uint64_t seed) {
         for (uint32_t x = 0; x < nn; x++)
             if (act_node_in(img, a, P->key[bi], x) && act_node_locks(img, a, x, ACT_NONE))
                 branch_of[x] = (int32_t)bi;
-    for (uint32_t bi = 0; bi < P->nbr; bi++) {
-        uint32_t key = P->key[bi];
-        memset(taken, 0, a->n_cones);
-        for (uint32_t k = 0; k < nn; k++) {
-            uint32_t x = order[k], ci = act_cone_of(img, a, x);
-            if (ci == ACT_NONE || taken[ci] || !act_node_in(img, a, key, x)) continue;
-            int has = 0;
-            for (uint32_t y = 0; y < nn && !has; y++)
-                has = act_node_in(img, a, key, y) && act_node_locks(img, a, y, ACT_NONE)
-                    && act_cone_of(img, a, y) == ci;
-            if (!has) continue;
-            taken[ci] = 1;
-            int pr = act_probe(L, P, x, bi, branch_of, reserved, seed + bi, vals);
-            if (pr < 0) goto out;
-            if (pr == 0) { rc = ZBC_ERR_SOLVE_UNSAT; goto out; }
-            const zbc_actcone *cone = zbc_act_cone(img, a, ci);
-            for (uint32_t y = 0; y < nn; y++) {
-                if (!act_node_in(img, a, key, y) || !act_node_locks(img, a, y, ACT_NONE)
-                        || act_cone_of(img, a, y) != ci) continue;
-                uint32_t inst = act_instance_of(L, cone, vals, y);
-                const zbc_actnode *n = zbc_act_node(img, a, y);
-                for (uint32_t c = 0; c < n->n_claims; c++) {
-                    const zbc_actclaim *cl = &img->actclaims[n->claim0 + c];
-                    uint32_t pid = act_pool_for(img, cl->pool0, cl->n_pools, inst);
-                    uint32_t vi = act_cone_slot(img, cone, cl->iid_slot);
-                    if (!cl->lock || pid >= np || !P->shared[pid] || vi == ACT_NONE
-                            || (uint64_t)vals[vi] >= 64) continue;
-                    uint64_t bit = 1ull << vals[vi];
-                    P->fp[bi * np + pid] |= bit;
-                    reserved[pid] |= bit;
+    /* The first order is the branches' own, so a seed that succeeded there
+     * keeps its result. */
+    for (uint32_t bi = 0; bi < P->nbr; bi++) border[bi] = bi;
+    for (uint32_t attempt = 0, tries = 2 * P->nbr + 1;; attempt++) {
+        int32_t failed = -1;
+        uint64_t aseed = seed + (uint64_t)attempt * P->nbr;
+        memset(P->fp, 0, (size_t)P->nbr * np * sizeof(uint64_t));
+        memset(reserved, 0, (np + 1) * sizeof(uint64_t));
+        memset(done, 0, P->nbr);
+        for (uint32_t oi = 0; oi < P->nbr && failed < 0; oi++) {
+            uint32_t bi = border[oi], key = P->key[bi];
+            memset(taken, 0, a->n_cones);
+            for (uint32_t k = 0; k < nn; k++) {
+                uint32_t x = order[k], ci = act_cone_of(img, a, x);
+                if (ci == ACT_NONE || taken[ci] || !act_node_in(img, a, key, x)) continue;
+                int has = 0;
+                for (uint32_t y = 0; y < nn && !has; y++)
+                    has = act_node_in(img, a, key, y) && act_node_locks(img, a, y, ACT_NONE)
+                        && act_cone_of(img, a, y) == ci;
+                if (!has) continue;
+                taken[ci] = 1;
+                int pr = act_probe(L, P, x, bi, branch_of, reserved, done, aseed + bi, vals);
+                if (pr < 0) goto out;
+                if (pr == 0) { failed = (int32_t)bi; break; }
+                const zbc_actcone *cone = zbc_act_cone(img, a, ci);
+                for (uint32_t y = 0; y < nn; y++) {
+                    if (!act_node_in(img, a, key, y) || !act_node_locks(img, a, y, ACT_NONE)
+                            || act_cone_of(img, a, y) != ci) continue;
+                    uint32_t inst = act_instance_of(L, cone, vals, y);
+                    const zbc_actnode *n = zbc_act_node(img, a, y);
+                    for (uint32_t c = 0; c < n->n_claims; c++) {
+                        const zbc_actclaim *cl = &img->actclaims[n->claim0 + c];
+                        uint32_t pid = act_pool_for(img, cl->pool0, cl->n_pools, inst);
+                        uint32_t vi = act_cone_slot(img, cone, cl->iid_slot);
+                        if (!cl->lock || pid >= np || !P->shared[pid] || vi == ACT_NONE
+                                || (uint64_t)vals[vi] >= 64) continue;
+                        uint64_t bit = 1ull << vals[vi];
+                        P->fp[bi * np + pid] |= bit;
+                        reserved[pid] |= bit;
+                    }
                 }
             }
+            done[bi] = 1;
         }
+        if (failed < 0) break;
+        if (attempt + 1 == tries || border[0] == (uint32_t)failed) {
+            rc = ZBC_ERR_SOLVE_UNSAT;
+            goto out;
+        }
+        uint32_t k = 0;
+        while (border[k] != (uint32_t)failed) k++;
+        for (; k > 0; k--) border[k] = border[k - 1];
+        border[0] = (uint32_t)failed;
     }
     zbc_mt_t g;
     zbc_mt_seed(&g, seed);
@@ -1674,7 +1698,7 @@ static int act_footprints(interp_locals_t *L, uint32_t scope, uint64_t seed) {
     P->at = r->entered_at[scope];
     rc = ZBC_OK;
 out:
-    free(reserved); free(branch_of); free(order); free(taken); free(vals); free(users);
+    free(reserved); free(branch_of); free(order); free(taken); free(vals); free(users); free(done);
     return rc;
 }
 
