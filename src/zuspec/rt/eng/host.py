@@ -180,6 +180,12 @@ class HostEvent:
         return self.msg
 
 
+#: C ``zbc_message_f``: (ctx, severity, level, text, len).
+MSG_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64,
+                          ctypes.c_char_p, ctypes.c_uint32)
+#: zbc_interp.h ``ZBC_MSG_SEV_*``: on_message's severity.
+MSG_INFO, MSG_ERROR, MSG_FATAL, MSG_RUNTIME = range(4)
+
 #: C ``zbc_ev_out_f``: (ctx, bytes, len), a binary trace's next bytes.
 EV_OUT_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p,
                              ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t)
@@ -330,6 +336,7 @@ def bind(lib) -> ctypes.CDLL:
                          ctypes.c_char_p, ctypes.c_size_t], ctypes.c_int),
         "zbrt_bench_failed": ([vp], ctypes.c_long),
         "zbrt_set_events": ([vp, vp], None),
+        "zbrt_set_message": ([vp, MSG_FN, vp], None),
         "zbrt_notify": ([vp, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64],
                          ctypes.c_int),
         "zbrt_set_irq": ([vp, ctypes.c_char_p], ctypes.c_int),
@@ -495,6 +502,7 @@ class Engine:
             raise NativeError(_error(self.lib, None, None))
         self._sink = None
         self._out = None
+        self._msg = None
         self._links = {}              # (api, ctx) -> HANDLER_FN, kept alive
         self._listeners = {}          # id(listener) -> LISTENER_FN, kept alive
         self._calls = weakref.WeakValueDictionary()   # id -> NativeCall (step)
@@ -529,6 +537,25 @@ class Engine:
                 *(str(header[k]).encode() for k in ks))
             self.lib.zbc_ev_header(self._sink, keys, vals, len(ks))
         self.lib.zbrt_set_events(self._h, self._sink)
+
+    def on_message(self, fn: Optional[Callable[[int, int, str], None]]) -> None:
+        """Give ``fn(severity, level, text)`` the text of every later call's
+        message(), print(), error() and fatal() as it is formatted (None:
+        none); severity is a ``MSG_*``. message() comes only at or below the
+        run's verbosity (``opts`` ``verbosity=N``; default 0, NONE)."""
+        if not self._h:
+            raise HostStateError("the engine is freed")
+        if fn is None:
+            self._msg = None
+            self.lib.zbrt_set_message(self._h, MSG_FN(), None)
+            return
+
+        @MSG_FN
+        def _msg(_ctx, sev, level, text, n):
+            fn(sev, level, ctypes.string_at(text, n).decode(errors="replace"))
+
+        self._msg = _msg              # keep the callback alive
+        self.lib.zbrt_set_message(self._h, _msg, None)
 
     def call(self, entry: str = "", args: Sequence[int] = (),
              comp_path: str = "", seed: int = 0,

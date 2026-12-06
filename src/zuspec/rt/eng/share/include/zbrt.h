@@ -292,6 +292,12 @@ int           zbrt_bind(zbrt_t *e, uint32_t coro, int on);
  * and log did; this stays only to set the verbosity, until a run option does. */
 void          zbrt_set_host(zbrt_t *e, zbc_host_t *host);
 
+/* Hand the text of every later call's message(), print(), error() and
+ * fatal() to `fn` (zbc_interp.h zbc_message_f; NULL: none), as it is
+ * formatted; message() only at or below zbrt_load's `verbosity=N`. It wins
+ * over zbrt_set_host's callback. The host keeps `ctx` alive. */
+void          zbrt_set_message(zbrt_t *e, zbc_message_f fn, void *ctx);
+
 /* Raise debug events into `sink` (zbc_events.h; NULL: none) in every later
  * call of `e`; which events, per coroutine, is the sink's zbc_ev_watch mask.
  * It wins over the events of zbrt_set_host's host. The host keeps it alive. */
