@@ -37,7 +37,10 @@ def _build_dv_solve(build_dir: Path):
         subprocess.run(["cmake", str(_DV_SOLVE_DIR), "-DCMAKE_BUILD_TYPE=Release",
                         "-DPACKAGES_DIR=" + str(_DV_SOLVE_DIR.parent)],
                        cwd=build_dir, check=True, capture_output=True)
-        subprocess.run(["cmake", "--build", str(build_dir), "--parallel"],
+        # Bounded -j: a bare --parallel is an unbounded `make -j`, which
+        # OOM-kills a memory-limited job (and whatever else is in it).
+        jobs = str(len(os.sched_getaffinity(0)))
+        subprocess.run(["cmake", "--build", str(build_dir), "--parallel", jobs],
                        check=True, capture_output=True)
     except (subprocess.CalledProcessError, OSError):
         return None

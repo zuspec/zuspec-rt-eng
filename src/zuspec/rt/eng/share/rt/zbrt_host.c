@@ -36,6 +36,8 @@ struct zbrt_s {
     uint64_t     step_limit;    /* zbrt_load's `step_limit=N` (zbc_host_t's) */
     uint32_t     seed_keyed;    /* keyed seeds: zbrt_load's `seed_mode` and SEEDKEY (zbc_host_t's) */
     struct zbc_ev_sink_s *events; /* zbrt_set_events, or NULL */
+    zbc_message_f msg_fn;       /* zbrt_set_message, or NULL */
+    void        *msg_ctx;
     uint32_t     irq_coro;      /* zbrt_set_irq's handler (0xFFFFFFFF: none) */
     uint8_t     *bound;         /* zbrt_bind's, per coroutine, or NULL */
     uint32_t     n_notes;       /* zbrt_notify's, until the next zbrt_run */
@@ -203,6 +205,10 @@ static void call_host(zbrt_t *e, zbc_host_t *host, zbc_yield_t *y) {
         host->verbosity  = e->verbosity;
     }
     if (e->events) host->events = e->events;
+    if (e->msg_fn) {
+        host->message = e->msg_fn;
+        host->msg_ctx = e->msg_ctx;
+    }
     host->step_limit = e->step_limit;
     host->seed_stream = !e->seed_keyed;
     memset(y, 0, sizeof(*y));
@@ -365,6 +371,12 @@ zbrt_t *zbrt_load(const uint8_t *img, size_t len, const char *opts) {
 
 void zbrt_set_host(zbrt_t *e, zbc_host_t *host) {
     if (e) e->host = host;
+}
+
+void zbrt_set_message(zbrt_t *e, zbc_message_f fn, void *ctx) {
+    if (!e) return;
+    e->msg_fn = fn;
+    e->msg_ctx = ctx;
 }
 
 void zbrt_set_events(zbrt_t *e, struct zbc_ev_sink_s *sink) {

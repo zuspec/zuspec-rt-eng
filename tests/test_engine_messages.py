@@ -167,3 +167,39 @@ def test_unformattable_value_stops_the_run(eng):
     got, _cb = _texts(host)
     assert run_image(eng, model.to_bytes(), fields=[0], host=host).status == ZBC_ERR_RUNTIME
     assert got == []
+
+
+@pytest.mark.parametrize("opts,level,want", [
+    ("verbosity=2", 2, [(0, 2, "x 1")]),
+    ("verbosity=2", 3, []),                 # above the run's verbosity
+    (None, 1, []),                          # default verbosity 0 (NONE)
+])
+def test_host_engine_hands_message_text_to_on_message(_rawlib, opts, level, want):
+    """host.Engine.on_message: the text of each message() at or below the
+    run's verbosity, as it is formatted; None stops it."""
+    from zuspec.rt.eng.host import Engine, MSG_INFO
+    model = _fmt_model("x %d", [I8], [1], level=level)
+    got = []
+    with Engine(_rawlib, model.to_bytes(), opts=opts) as e:
+        e.on_message(lambda sev, lvl, txt: got.append((sev, lvl, txt)))
+        call = e.call(obj_slots=1)
+        assert call.run().status_name == "DONE"
+        call.end()
+        assert got == want and all(g[0] == MSG_INFO for g in got)
+        e.on_message(None)
+        call = e.call(obj_slots=1)
+        assert call.run().status_name == "DONE"
+        call.end()
+    assert got == want
+
+
+def test_host_engine_hands_error_text_to_on_message(_rawlib):
+    from zuspec.rt.eng.host import Engine, MSG_ERROR
+    model = _fmt_model("bad %s=%d", [STR, I8], [1, -1], fn_id=BUILTIN_ERROR_MSG)
+    got = []
+    with Engine(_rawlib, model.to_bytes()) as e:
+        e.on_message(lambda *m: got.append(m))
+        call = e.call(obj_slots=1)
+        call.run()
+        call.end()
+    assert got == [(MSG_ERROR, 0, "bad world=-1")]
