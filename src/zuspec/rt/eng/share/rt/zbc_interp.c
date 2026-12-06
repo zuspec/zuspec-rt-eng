@@ -2289,6 +2289,190 @@ static void act_addr_release(zbc_actrun_t *r, uint32_t node, zbc_stims_t *st) {
     }
 }
 
+/* act_solve: run inferred node r->infer_run first, then solve again (M9a3). */
+#define ACT_INFER_RUN 1
+#define ACT_INFER_DEPTH 8   /* pyvm infer.MAX_DEPTH */
+
+/* Whether node `w`'s state writes write pool slot `s` (any instance's). */
+static int act_writes_slot(const zbc_image_t *img, const zbc_act *a, uint32_t w, uint32_t s) {
+    const zbc_actnode *n = zbc_act_node(img, a, w);
+    for (uint32_t k = 0; k < n->n_swrites; k++) {
+        const zbc_actwrite *x = zbc_act_write(img, n->swrite0 + k);
+        const uint32_t *pp = zbc_act_list(img, x->pool0);
+        for (uint32_t j = 0; j < x->n_pools; j++) {
+            uint32_t pid = pp[2 * j + 1];
+            if (pid >= a->n_pools) continue;
+            const zbc_actpool *pl = &img->actpools[a->pool0 + pid];
+            const uint32_t *sl = zbc_act_list(img, pl->slot0);
+            for (uint32_t i = 0; i < pl->n_slots; i++)
+                if (sl[i] == s) return 1;
+        }
+    }
+    return 0;
+}
+
+/* pyvm _attempt(write=False) with _infer_pins: whether node L->node's cone
+ * `ci` can hold with inferred writers `ch` (n, run last to first) on: each
+ * reader's state inputs from a pool its writer writes are free, and the
+ * last writer's subtree reads the current object. */
+static int act_infer_probe(interp_locals_t *L, uint32_t ci, const uint32_t *ch, uint32_t n,
+                           const uint32_t *pin_var, const int64_t *pin_val, uint32_t npin,
+                           uint64_t seed) {
+    const zbc_image_t *img = L->img;
+    const zbc_act *a = L->act;
+    zbc_actrun_t *r = L->ar;
+    uint32_t node = L->node, site = r->site_of[node];
+    const zbc_actcone *cone = zbc_act_cone(img, a, ci);
+    uint32_t nv = cone->n_vars, nc = cone->n_cons, m = 0, nadd = 0;
+    uint8_t *en = (uint8_t *)calloc(nc + 1, 1);
+    uint32_t *pv = (uint32_t *)calloc(npin + nv + 1, sizeof(uint32_t));
+    int64_t *pl = (int64_t *)calloc(npin + nv + 1, sizeof(int64_t));
+    int64_t *vals = (int64_t *)calloc(nv + 1, sizeof(int64_t));
+    const void **adds = (const void **)calloc(nc + 2, sizeof(void *));
+    int ok = 0;
+    if (!en || !pv || !pl || !vals || !adds) goto out;
+    for (uint32_t i = 0; i < nc; i++) {
+        en[i] = (uint8_t)act_in_force(img, a, r, zbc_act_con(img, cone->con0 + i), node, site);
+        if (en[i]) adds[nadd++] = zbc_act_blob(img, zbc_act_con(img, cone->con0 + i)->blob_off);
+    }
+    if (r->apart) adds[nadd++] = r->apart;
+    for (uint32_t k = 0; k < npin; k++) {
+        const zbc_actvar *v = zbc_act_var(img, cone->var0 + pin_var[k]);
+        int drop = 0;
+        for (uint32_t j = 0; !drop && j < n; j++)
+            drop = v->node == (j ? ch[j - 1] : node) && v->live_from != ACT_NONE
+                && act_writes_slot(img, a, ch[j], v->live_from);
+        if (!drop) { pv[m] = pin_var[k]; pl[m++] = pin_val[k]; }
+    }
+    for (uint32_t i = 0; i < nv; i++) {
+        const zbc_actvar *v = zbc_act_var(img, cone->var0 + i);
+        if (v->live_from == ACT_NONE || v->node >= a->n_nodes || v->live_from >= L->obj->n
+                || r->infer_root[v->node] != ch[n - 1] || r->committed[v->node]) continue;
+        pv[m] = i;
+        pl[m++] = act_domain_value(L->obj->slots[v->live_from], v);
+    }
+    ok = zbc_solver_cone(zbc_act_blob(img, cone->base_off), adds, nadd,
+                         pv, pl, m, seed, vals, nv) == ZBC_SOLVER_OK;
+out:
+    free(en); free(pv); free(pl); free(vals); free(adds);
+    return ok;
+}
+
+/* Calls f(L, id, ctx) for each inferred state writer listed at sinfer0
+ * (block 1: n inputs; each ref, m groups; each inst, k ids) of instance
+ * `inst` (ACT_NONE: any); returns the first nonzero f, or 0. */
+static int act_writers_each(interp_locals_t *L, uint32_t s0, uint32_t inst,
+                            int (*f)(interp_locals_t *, uint32_t, void *), void *ctx) {
+    const uint32_t *b = zbc_act_list(L->img, s0);
+    uint32_t i = 1;
+    for (uint32_t e = 0, n = b[0]; e < n; e++) {
+        uint32_t m = b[i + 1];
+        i += 2;
+        for (uint32_t g = 0; g < m; g++) {
+            uint32_t gi = b[i], k = b[i + 1];
+            for (uint32_t x = 0; x < k; x++)
+                if (inst == ACT_NONE || gi == inst) {
+                    int rc = f(L, b[i + 2 + x], ctx);
+                    if (rc) return rc;
+                }
+            i += 2 + k;
+        }
+    }
+    return 0;
+}
+
+struct act_infer_ctx_s {
+    uint32_t ci, npin, *ch, n, *left, nl;
+    const uint32_t *pin_var;
+    const int64_t *pin_val;
+    uint64_t seed;
+};
+
+static int act_chain_probe(interp_locals_t *L, struct act_infer_ctx_s *c);
+
+/* pyvm _chain_probe, one writer q of the chain's last writer's inputs. */
+static int act_chain_one(interp_locals_t *L, uint32_t q, void *ctx) {
+    struct act_infer_ctx_s *c = (struct act_infer_ctx_s *)ctx;
+    zbc_actrun_t *r = L->ar;
+    if (q >= L->act->n_nodes) return 0;
+    r->infer_on[q] = 1;
+    c->ch[c->n++] = q;
+    int ok = act_infer_probe(L, c->ci, c->ch, c->n, c->pin_var, c->pin_val, c->npin, c->seed)
+        || act_chain_probe(L, c);
+    c->n--;
+    r->infer_on[q] = 0;
+    return ok;
+}
+
+/* pyvm _chain_probe: whether the chain's last writer can read an object a
+ * writer of its own inputs outputs, at most ACT_INFER_DEPTH deep. */
+static int act_chain_probe(interp_locals_t *L, struct act_infer_ctx_s *c) {
+    uint32_t s0 = zbc_act_node(L->img, L->act, c->ch[c->n - 1])->sinfer0;
+    if (!s0 || c->n >= ACT_INFER_DEPTH) return 0;
+    return act_writers_each(L, s0, ACT_NONE, act_chain_one, c);
+}
+
+static int act_writer_off(interp_locals_t *L, uint32_t q, void *ctx) {
+    (void)ctx;
+    if (q < L->act->n_nodes && L->ar->infer_tried[q]) L->ar->infer_on[q] = 0;
+    return 0;
+}
+
+static int act_writer_left(interp_locals_t *L, uint32_t q, void *ctx) {
+    struct act_infer_ctx_s *c = (struct act_infer_ctx_s *)ctx;
+    if (q < L->act->n_nodes && !L->ar->infer_tried[q] && c->nl < L->act->n_nodes)
+        c->left[c->nl++] = q;
+    return 0;
+}
+
+static int act_writer_any(interp_locals_t *L, uint32_t q, void *ctx) {
+    (void)L; (void)q; (void)ctx;
+    return 1;
+}
+
+/* pyvm Activation._infer_next for a state input (M9a5): the next inferred
+ * writer of node L->node's state inputs to run first, in an order drawn
+ * from `seed` among those not tried yet for this solve whose constraints
+ * and the node's can hold together; ACT_NONE when none is left. */
+static uint32_t act_infer_next(interp_locals_t *L, uint32_t ci,
+                               const uint32_t *pin_var, const int64_t *pin_val,
+                               uint32_t npin, uint64_t seed) {
+    const zbc_act *a = L->act;
+    zbc_actrun_t *r = L->ar;
+    uint32_t s0 = zbc_act_node(L->img, a, L->node)->sinfer0;
+    if (!s0) return ACT_NONE;
+    uint32_t ch[ACT_INFER_DEPTH + 1];
+    struct act_infer_ctx_s c = { ci, npin, ch, 0, NULL, 0, pin_var, pin_val, seed };
+    c.left = (uint32_t *)calloc(a->n_nodes + 1, sizeof(uint32_t));
+    if (!c.left) return ACT_NONE;
+    /* the frame's instance's writers; M9b1c (any instance's, the solve
+     * choosing the node's) is not done here: all are tried */
+    uint32_t inst = act_writers_each(L, s0, L->comp, act_writer_any, NULL) ? L->comp : ACT_NONE;
+    act_writers_each(L, s0, ACT_NONE, act_writer_off, NULL);
+    act_writers_each(L, s0, inst, act_writer_left, &c);
+    zbc_mt_t g;
+    zbc_mt_seed(&g, seed);
+    for (uint32_t i = c.nl; i-- > 1;) {   /* random.Random(seed).shuffle */
+        uint32_t j = (uint32_t)zbc_mt_randrange(&g, 0, (uint64_t)i + 1), t = c.left[i];
+        c.left[i] = c.left[j];
+        c.left[j] = t;
+    }
+    uint32_t p = ACT_NONE;
+    for (uint32_t i = 0; i < c.nl && p == ACT_NONE; i++) {
+        uint32_t q = c.left[i];
+        r->infer_tried[q] = r->infer_on[q] = 1;
+        ch[0] = q;
+        c.n = 1;
+        if (act_infer_probe(L, ci, ch, 1, pin_var, pin_val, npin, seed)
+                || act_chain_probe(L, &c))
+            p = q;
+        else
+            r->infer_on[q] = 0;
+    }
+    free(c.left);
+    return p;
+}
+
 /* pyvm Activation.solve for a node of cone `ci` with no picks, pools or
  * claims: the constraints in force, the pins, the cone's witness if it is a
  * solution of this solve (_reuse), else a solve (_attempt), then commit. */
@@ -2352,12 +2536,27 @@ static int act_solve(interp_locals_t *L, uint32_t ci, uint64_t seed) {
         int sr = act_attempt(L, ci, en, pin_var, pin_val, npin, seed, vals, adds);
         if (sr != ZBC_SOLVER_OK) {
             rc = sr == ZBC_SOLVER_UNSAT ? ZBC_ERR_SOLVE_UNSAT : ZBC_ERR_SOLVE_FAIL;
-            if (sr == ZBC_SOLVER_UNSAT) note_cone_unsat(L, ci, en, nc, pin_var, pin_val, npin);
+            if (sr == ZBC_SOLVER_UNSAT) {
+                /* 3a: a state guard is met first, by an inferred writer (M9a5) */
+                uint32_t p = act_infer_next(L, ci, pin_var, pin_val, npin, seed);
+                if (p != ACT_NONE) {
+                    r->infer_run = p;
+                    rc = ACT_INFER_RUN;
+                    goto out;
+                }
+                note_cone_unsat(L, ci, en, nc, pin_var, pin_val, npin);
+            }
             goto out;
         }
     }
 committed:
     r->committed[node] = 1;
+    /* pyvm _solved: the writers tried for this solve are off again */
+    for (uint32_t q = 0; q < a->n_nodes; q++) {
+        uint32_t i0 = zbc_act_node(img, a, q)->infer0;
+        if (i0 != ACT_NONE && zbc_act_list(img, i0)[0] == node)
+            r->infer_tried[q] = r->infer_on[q] = 0;
+    }
     if (node == 0) {
         /* The root's solve chose each state pool's initial object. */
         for (uint32_t p = 0; p < a->n_pools; p++) {
@@ -2472,8 +2671,12 @@ static void note_cone_unsat(interp_locals_t *L, uint32_t ci, const uint8_t *en, 
     if (!L->run || L->run->status != ZBC_OK || !L->host || !L->host->yield || !L->act) return;
     zbc_yield_t *y = L->host->yield;
     const zbc_actcone *cone = zbc_act_cone(L->img, L->act, ci);
-    for (uint32_t i = 0; cone && i < cone->n_cons; i++)
-        if (zbc_act_con(L->img, cone->con0 + i)->kind == 4) y->err_infer = 1;
+    for (uint32_t i = 0; cone && i < cone->n_cons; i++) {
+        /* a state writer's was tried (act_infer_next): the scenario's failure */
+        const zbc_actcon *c = zbc_act_con(L->img, cone->con0 + i);
+        uint32_t q = c->owner < L->act->n_nodes && L->ar ? L->ar->infer_root[c->owner] : ACT_NONE;
+        if (c->kind == 4 && !(q != ACT_NONE && L->ar->infer_tried[q])) y->err_infer = 1;
+    }
     uint32_t max = (uint32_t)(sizeof(y->err_en) / sizeof(y->err_en[0])), ne = 0;
     for (uint32_t i = 0; i < nc; i++) ne += en[i] != 0;
     if (ne > max || npin > max) return;
@@ -3393,6 +3596,41 @@ resume:
                 if (!L->obj) return halt(thread, L, ZBC_ERR_NO_OBJ, in->op, 0);
                 L->seed_state = lcg_next(L->seed_state);
                 int src = act_solve(L, ci, L->seed_state);
+                if (src == ACT_INFER_RUN) {
+                    /* pyvm _run_inferred: run the inferred node to completion,
+                     * then this SOLVE_NODE again (no pc++) */
+                    const zbc_act *a = L->act;
+                    uint32_t p = L->ar->infer_run, psite = ACT_NONE, target = ACT_NONE;
+                    L->ar->infer_run = ACT_NONE;
+                    const zbc_actnode *pn = zbc_act_node(L->img, a, p);
+                    const char *ty = zbc_image_act_str(L->img, pn->type);
+                    for (uint32_t s = 0; s < a->n_sites; s++)
+                        if (zbc_act_site(L->img, a, s)->target == p) { psite = s; break; }
+                    for (uint32_t i = 0; ty && i < L->img->entry_count; i++)
+                        if (L->img->entries[i].kind == ZBC_ENTRY_ACTION
+                                && L->img->entries[i].qname
+                                && zbc_image_str(L->img, L->img->entries[i].qname)
+                                && !strcmp(zbc_image_str(L->img, L->img->entries[i].qname), ty)) {
+                            target = L->img->entries[i].coro;
+                            break;
+                        }
+                    if (psite == ACT_NONE || target >= L->img->coro_count)
+                        return halt(thread, L, ZBC_ERR_SOLVE_FAIL, in->op, 0);
+                    act_enter_node(L->img, a, L->ar, p, psite);
+                    uint32_t obase = L->base - zbc_act_node(L->img, a, L->node)->base + pn->base;
+                    uint32_t ccomp = pn->n_comp != 1 ? COMP_UNCHOSEN
+                        : L->comp >= COMP_UNCHOSEN ? L->comp
+                        : L->comp + zbc_act_list(L->img, pn->comp0)[0];
+                    L->call_ret_reg = -1;
+                    L->resuming_call = 1;
+                    L->invoke_yield = 1;
+                    return zsp_timebase_call(thread, &zbc_interp_task,
+                                             L->img, (int)target, (zbc_result_t *)0,
+                                             L->obj, obase, L->spawn_budget, L->host,
+                                             child_seed(L, target),
+                                             (const uint64_t *)0, (uint32_t)0, L->run, 0,
+                                             L->act, p | ACT_NODE_FRAME, ccomp, L->ar);
+                }
                 if (src != ZBC_OK) return halt(thread, L, src, in->op, 0);
                 /* The solve chose the node's instance (comp_slot, P4.10d2). */
                 uint32_t cs = zbc_act_node(L->img, L->act, L->node)->comp_slot;
