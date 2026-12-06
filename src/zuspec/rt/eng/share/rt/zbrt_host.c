@@ -39,6 +39,9 @@ struct zbrt_s {
     zbc_message_f msg_fn;       /* zbrt_set_message, or NULL */
     void        *msg_ctx;
     uint32_t     irq_coro;      /* zbrt_set_irq's handler (0xFFFFFFFF: none) */
+    zbrt_irq_done_f irq_done;   /* zbrt_on_irq_done, or NULL */
+    void        *irq_done_ud;
+    uint64_t     irq_seq;       /* handlers started so far (zbrt_on_irq_done's seq) */
     uint8_t     *bound;         /* zbrt_bind's, per coroutine, or NULL */
     uint32_t     n_notes;       /* zbrt_notify's, until the next zbrt_run */
     struct { uint32_t kind, id; uint64_t value; } notes[ZBRT_NOTES_MAX];
@@ -2754,6 +2757,57 @@ static int chan_put(zbrt_call_t *h, uint32_t id, uint64_t value) {
     return 0;
 }
 
+/* Interrupt handler threads whose end zbrt_on_irq_done reports. A thread's
+ * exit_f is given only the thread, so the records are kept here; a call's go
+ * when it ends (zbrt_call_end: a handler that never finished is not done). */
+typedef struct irq_rec_s {
+    zsp_thread_t *t;
+    zbrt_call_t  *h;
+    uint32_t      id;
+    uint64_t      seq;
+    struct irq_rec_s *next;
+} irq_rec_t;
+static irq_rec_t *g_irq_recs;
+
+static void irq_exit(zsp_thread_t *t) {
+    for (irq_rec_t **p = &g_irq_recs; *p; p = &(*p)->next) {
+        irq_rec_t *r = *p;
+        if (r->t != t) continue;
+        *p = r->next;
+        zbrt_t *e = r->h->e;
+        if (e != NULL && e->irq_done != NULL)
+            e->irq_done(e->irq_done_ud, r->id, r->seq);
+        free(r);
+        return;
+    }
+}
+
+static void irq_watch(zbrt_call_t *h, zsp_thread_t *t, uint32_t id, uint64_t seq) {
+    irq_rec_t *r = (irq_rec_t *)malloc(sizeof(*r));
+    if (r == NULL) return;
+    r->t = t;
+    r->h = h;
+    r->id = id;
+    r->seq = seq;
+    r->next = g_irq_recs;
+    g_irq_recs = r;
+    t->exit_f = &irq_exit;
+}
+
+static void irq_drop(zbrt_call_t *h) {
+    for (irq_rec_t **p = &g_irq_recs; *p;) {
+        irq_rec_t *r = *p;
+        if (r->h == h) { *p = r->next; free(r); }
+        else p = &r->next;
+    }
+}
+
+void zbrt_on_irq_done(zbrt_t *e, zbrt_irq_done_f fn, void *ud) {
+    if (!e) return;
+    e->irq_done = fn;
+    e->irq_done_ud = ud;
+}
+
 /* Take the engine's notifications into call `h` (host-abi.md "Notify"): an
  * IRQ starts the interrupt handler as a thread of its own in the root
  * component, seeded like the call (pyvm HostCall._irq); a CHAN puts on its
@@ -2777,11 +2831,18 @@ static int take_notes(zbrt_call_t *h) {
              * zero-parameter handler never reads it); the frame copies it. */
             uint64_t irq_args[ZBC_CALL_MAX_ARGS] = {0};
             irq_args[0] = e->notes[i].id;
-            zsp_timebase_thread_create(
+            zsp_thread_t *t = zsp_timebase_thread_create(
                 h->tb, &zbc_interp_task, ZSP_THREAD_FLAGS_NONE,
                 &e->img, (int)e->irq_coro, (zbc_result_t *)0, (zbc_obj_t *)0,
                 (uint32_t)0, &h->spawn_budget, &h->host, h->seed,
                 (const uint64_t *)irq_args, (uint32_t)0, &h->res, (uint32_t)0, ZBC_FRAME_ROOT);
+            e->irq_seq++;
+            if (t != NULL && e->irq_done != NULL) {
+                if (t->leaf == NULL)    /* it ended as it started */
+                    e->irq_done(e->irq_done_ud, e->notes[i].id, e->irq_seq);
+                else
+                    irq_watch(h, t, e->notes[i].id, e->irq_seq);
+            }
             continue;
         }
         h->state = CALL_ERROR;
@@ -2953,6 +3014,13 @@ drain:
         const zbc_yield_t *y = &h->yield;
         zbrt_req_t *r = &h->req;
         memset(r, 0, sizeof(*r));
+        if (y->state == ZBC_YIELD_WAIT && y->on_event && h->e->n_notes) {
+            /* notified during this run (an IRQ raised as a handler ended,
+             * zbrt_on_irq_done): take it now, as the next run would */
+            h->yield.state = ZBC_YIELD_NONE;
+            if (take_notes(h) != 0) return ZBRT_ERROR;
+            goto drain;
+        }
         if (y->state == ZBC_YIELD_WAIT) {
             /* `now` stays the time the call waits from until it runs again. */
             r->status = ZBRT_WAIT;
@@ -3676,6 +3744,7 @@ void zbrt_call_end(zbrt_call_t *h) {
         if (h->obj_h && h->obj_h < h->e->n_objs && h->e->objs[h->obj_h].call == h)
             h->e->objs[h->obj_h].call = NULL;    /* the handle's call is over */
     }
+    irq_drop(h);
     if (h->tb != NULL)
         zsp_timebase_destroy(h->tb);   /* drops threads that never finished */
     if (h->e != NULL) zbc_stims_drop(&h->e->stims, &h->host);

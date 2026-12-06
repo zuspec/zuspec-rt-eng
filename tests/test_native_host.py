@@ -225,6 +225,65 @@ def test_an_irq_wakes_a_call_waiting_on_an_event_alike(_rawlib):
     assert got == want
 
 
+def test_raise_irq_gives_the_handler_call_whose_on_done_runs_when_it_returns(_rawlib):
+    # pyvm's ctx.raise_irq returns the handler's HostCall; Engine.raise_irq
+    # the same handle on C, ended once the handler thread returns
+    with nhost.Engine(_rawlib, _irq_model().to_bytes()) as eng:
+        assert eng.raise_irq(3) is None             # no handler: no call
+    with nhost.Engine(_rawlib, _irq_model().to_bytes()) as eng:
+        eng.set_irq("irq")
+        call = eng.call()
+        assert call.run().status_name == "WAIT"
+        seen = []
+        h = eng.raise_irq(3)
+        h.on_done(lambda c, r: seen.append((c.irq, r.status_name)))
+        assert not h.done and seen == []
+        r = call.run()
+        while r.status == nhost.WAIT:
+            r = call.run()
+        assert (r.status_name, call.result) == ("DONE", 12)
+        assert h.done and seen == [(3, "DONE")]
+        h.on_done(lambda c, r: seen.append("late"))
+        assert seen[-1] == "late"
+        call.end()
+
+
+def test_an_irq_raised_as_a_handler_ends_is_taken_in_the_same_run(_rawlib):
+    # a double re-raises a line still high from on_done: the call must not
+    # stop on WAIT EVENT with that notification still queued
+    from zuspec.be.bc.model import INSTR_F_SPIN, EntryPoint
+    from test_engine_components import _with_comps
+    model = _with_comps([           # the root wakes on the second interrupt
+        ("root", [Instr(Op.LD_COMP, args=(0, 0)),            # @0
+                  Instr(Op.BRZ, args=(0, 3)),
+                  Instr(Op.RET, args=(0,)),
+                  Instr(Op.YIELD, flags=INSTR_F_SPIN),        # @3
+                  Instr(Op.BR, args=(0,))]),
+        ("$comp_init", [C(0, 7), Instr(Op.ST_COMP, args=(0, 2)), Instr(Op.RET)]),
+        ("irq", [Instr(Op.LD_COMP, args=(0, 1)),             # @0
+                 Instr(Op.BRZ, args=(0, 5)),
+                 C(1, 12), Instr(Op.ST_COMP, args=(1, 0)), Instr(Op.RET),
+                 C(1, 1), Instr(Op.ST_COMP, args=(1, 1)),    # @5
+                 Instr(Op.RET)]),
+    ])
+    model.entries = {"irq": EntryPoint(coro=2, kind="function")}
+    with nhost.Engine(_rawlib, model.to_bytes()) as eng:
+        eng.set_irq("irq")
+        call = eng.call()
+        assert call.run().status_name == "WAIT"
+        ends = []
+
+        def again(c, r):
+            ends.append(c.irq)
+            if len(ends) == 1:
+                eng.raise_irq(4).on_done(again)
+
+        eng.raise_irq(3).on_done(again)
+        assert nhost.run_sync(call, None, None) == 12
+        assert ends == [3, 4]
+        call.end()
+
+
 def test_a_call_waiting_on_an_event_with_no_notify_stays_waiting(_rawlib):
     with nhost.Engine(_rawlib, _irq_model().to_bytes()) as eng:
         call = eng.call()

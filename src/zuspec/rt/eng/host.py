@@ -183,6 +183,8 @@ class HostEvent:
 #: C ``zbc_message_f``: (ctx, severity, level, text, len).
 MSG_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64,
                           ctypes.c_char_p, ctypes.c_uint32)
+IRQ_DONE_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64)
+
 #: zbc_interp.h ``ZBC_MSG_SEV_*``: on_message's severity.
 MSG_INFO, MSG_ERROR, MSG_FATAL, MSG_RUNTIME = range(4)
 
@@ -340,6 +342,7 @@ def bind(lib) -> ctypes.CDLL:
         "zbrt_notify": ([vp, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64],
                          ctypes.c_int),
         "zbrt_set_irq": ([vp, ctypes.c_char_p], ctypes.c_int),
+        "zbrt_on_irq_done": ([vp, IRQ_DONE_FN, vp], None),
         "zbrt_bind": ([vp, ctypes.c_uint32, ctypes.c_int], ctypes.c_int),
         "zbrt_dbg_enable": ([vp, ctypes.c_int], ctypes.c_int),
         "zbrt_dbg_set_breaks": ([vp, vp, ctypes.c_uint32, vp], ctypes.c_int),
@@ -582,6 +585,32 @@ class Engine:
             raise HostStateError("the engine is freed")
         if self.lib.zbrt_set_irq(self._h, (entry or "").encode()) != ZBRT_OK:
             raise NativeError(_error(self.lib, self._h, None))
+        self._irq_on = bool(entry)
+
+    def raise_irq(self, irq: int = 0) -> Optional["IrqCall"]:
+        """``notify(N_IRQ, irq)``, and the handler call it starts at the
+        next :meth:`NativeCall.run` (its ``on_done`` runs when the handler
+        returns; pyvm ``HostCall``), or None with no :meth:`set_irq`
+        handler (the run then ends in ERROR, as notify's does)."""
+        if not getattr(self, "_irq_on", False):
+            self.notify(N_IRQ, irq)
+            return None
+        if getattr(self, "_irq_cb", None) is None:
+            self._irq_calls = {}
+
+            @IRQ_DONE_FN
+            def _done(_ud, line, seq):
+                c = self._irq_calls.pop(seq, None)
+                if c is not None:
+                    c._ended()
+
+            self._irq_cb = _done          # keep the callback alive
+            self.lib.zbrt_on_irq_done(self._h, _done, None)
+        self.notify(N_IRQ, irq)
+        self._irq_sent = getattr(self, "_irq_sent", 0) + 1
+        call = IrqCall(irq)
+        self._irq_calls[self._irq_sent] = call
+        return call
 
     def bind(self, coro: int, on: bool = True) -> None:
         """From the next call on, each CALL of coroutine ``coro`` is an
@@ -1043,6 +1072,30 @@ class Engine:
 
     def __exit__(self, *exc):
         self.free()
+
+
+class IrqCall:
+    """The interrupt handler call :meth:`Engine.raise_irq` starts: ``done``
+    once it returned, ``on_done(fn)`` runs ``fn(call, request)`` then (at
+    once if it has), as pyvm's ``HostCall.on_done``. A handler that fails
+    ends its whole call in ERROR, so only DONE is reported here."""
+
+    def __init__(self, irq: int):
+        self.irq = irq
+        self.done = False
+        self._fns: List[Callable] = []
+
+    def on_done(self, fn: Callable) -> None:
+        if self.done:
+            fn(self, Request(DONE))
+        else:
+            self._fns.append(fn)
+
+    def _ended(self) -> None:
+        self.done = True
+        fns, self._fns = self._fns, []
+        for fn in fns:
+            fn(self, Request(DONE))
 
 
 class NativeCall:
