@@ -1794,11 +1794,12 @@ static int post_req(void *ctx, zbc_yield_t *y) {
     r->addr = y->addr;
     r->size = y->size;
     r->data = y->data;
-    /* The REG side table names the register; C runs at the root
-     * instance only (non-root instances: P4.10), so its id is `inst`. */
+    /* The REG side table names the register, relative to the requesting
+     * frame's component instance (pyvm: frame.comp + rel). */
     {
         const zbc_regent *re = zbc_image_reg_at(&h->e->img, y->pc);
-        r->reg_id = re ? re->inst : 0xFFFFFFFFu;
+        r->reg_id = !re || re->inst == 0xFFFFFFFFu ? 0xFFFFFFFFu
+                  : re->inst + (y->comp != 0xFFFFFFFFu ? y->comp : 0u);
     }
     /* The requesting instruction's PROV record (0xFFFFFFFF: none). */
     r->src_ref = y->pc < h->e->img.code_count && h->e->img.code[y->pc].src_ref
