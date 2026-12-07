@@ -219,6 +219,7 @@ static void call_host(zbrt_t *e, zbc_host_t *host, zbc_yield_t *y) {
     y->err_solve = 0xFFFFFFFFu;
     y->err_act = 0xFFFFFFFFu;
     y->err_par = 0xFFFFFFFFu;
+    y->err_infer_node = 0xFFFFFFFFu;
     host->yield = y;
     host->bound = e->bound;
     host->stims = &e->stims;
@@ -1526,11 +1527,16 @@ int zbrt_report(zbrt_t *e, const char *kind, uint64_t t_fs, const char *js,
         zbc_ev_key(s, "in_flight");
         zbc_ev_list(s, nl);
         for (uint32_t i = 0; i < nl; i++) {
-            zbc_ev_map(s, 2);
+            const char *inf = st->live[i].infer_for;
+            zbc_ev_map(s, inf[0] ? 3 : 2);
             zbc_ev_key(s, "stim");
             zbc_ev_str(s, st->live[i].stim, strlen(st->live[i].stim));
             zbc_ev_key(s, "type");
             zbc_ev_str(s, st->live[i].type, strlen(st->live[i].type));
+            if (inf[0]) {
+                zbc_ev_key(s, "inferred_for");
+                zbc_ev_str(s, inf, strlen(inf));
+            }
         }
         zbc_ev_key(s, "stim");
         if (ns) zbc_ev_str(s, sus[0], strlen(sus[0])); else zbc_ev_null(s);
@@ -3466,7 +3472,11 @@ static void set_call_err(zbrt_call_t *h) {
     /* An unsat solve: "solve" (its SOLVE index) and "pins" ([[var, value]]). */
     char solve[1200];
     solve[0] = 0;
-    if (h->yield.err_solve != 0xFFFFFFFFu) {
+    if (h->yield.err_infer_node != 0xFFFFFFFFu) {
+        snprintf(solve, sizeof(solve), ",\"act\":%u,\"infer\":{\"node\":%u,\"tried\":%u}",
+                 (unsigned)h->yield.err_act, (unsigned)h->yield.err_infer_node,
+                 (unsigned)h->yield.err_infer_tried);
+    } else if (h->yield.err_solve != 0xFFFFFFFFu) {
         size_t n = (size_t)snprintf(solve, sizeof(solve), ",\"solve\":%u,\"pins\":[",
                                     (unsigned)h->yield.err_solve);
         for (uint32_t i = 0; i < h->yield.err_npin && n + 48 < sizeof(solve); i++)
@@ -3495,10 +3505,13 @@ static void set_call_err(zbrt_call_t *h) {
     char msg[2 * sizeof(h->yield.err_text)];
     if (h->yield.err_text[0])
         json_escape(msg, sizeof(msg), h->yield.err_text);
-    else if (h->yield.err_infer)
-        snprintf(msg, sizeof(msg), "%s (%d): the solve may need an inferred action, and "
-                 "action inference is not supported by the C engine yet (M14)",
+    else if (h->yield.err_infer == 1)
+        snprintf(msg, sizeof(msg), "%s (%d): no object fits a buffer input and no action "
+                 "can be inferred to produce one",
                  zbc_status_name(h->res.status), h->res.status);
+    else if (h->yield.err_infer == 2)
+        snprintf(msg, sizeof(msg), "%s (%d): a state input may need an inferred writer, "
+                 "and none was tried", zbc_status_name(h->res.status), h->res.status);
     else
         snprintf(msg, sizeof(msg), "%s (%d)", zbc_status_name(h->res.status), h->res.status);
     snprintf(h->err, ZBRT_ERR_MAX,

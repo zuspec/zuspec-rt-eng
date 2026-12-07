@@ -161,11 +161,11 @@ static uint32_t act_skip_infer_groups(const zbc_image_t *img, uint32_t i, uint32
 
 /* An activation of img has a stream reference whose partner must be
  * inferred (sinfer0's second block, M9a6b). Unlike an inferred buffer
- * producer or state writer, which pyvm adds only when the solve needs one
- * (the C engine then fails that solve, saying inference is what it lacks,
- * zbrt_host.c err_infer), an unpaired stream always needs its partner, and
- * without it the run would end with the sender's output unconsumed and no
- * error. The C engine runs no inferred node until M14, so it refuses.
+ * producer or state writer, which both engines add only when the solve
+ * needs one (act_shape_next, act_infer_next), an unpaired stream always
+ * needs its partner, and without it the run would end with the sender's
+ * output unconsumed and no error. The C engine infers no stream partner
+ * yet, so it refuses.
  * Since scenario-shapes G4d such a partner is a shape's: the first word of
  * the activation's shape section (zbc_act shape0, G7) counts them. */
 static int act_infers_streams(const zbc_image_t *img) {
