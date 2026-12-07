@@ -1578,10 +1578,14 @@ out:
  * with the constraints in force once the branch is entered. Probed as if
  * entered (act_enter_scope: its traversals reset, values committed before
  * the select pinned); everything is put back. A traversal that picks a
- * buffer object or claims addresses is left to its own solve. 1: blocked;
- * 0: may be chosen; -1 on an error. Not yet: pyvm's _blocked (inference,
- * 3.1), _starves (bug 26) and its 4h lookahead to traversals after it. */
+ * buffer object is blocked when nothing can feed it (act_select_unfed, pyvm
+ * _blocked); one that claims addresses is left to its own solve. 1: blocked;
+ * 0: may be chosen; -1 on an error. Not yet: pyvm _blocked for state
+ * writers, _starves (bug 26) and its 4h lookahead to traversals after it. */
 static const uint32_t *act_addr_quads(const zbc_image_t *img, const zbc_actnode *n);
+static int act_select_unfed(interp_locals_t *L, uint32_t member, uint32_t ci,
+                            const uint8_t *en, uint32_t *pin_var, int64_t *pin_val,
+                            uint32_t npin);
 static int act_select_blocked(interp_locals_t *L, uint32_t scope) {
     const zbc_image_t *img = L->img;
     const zbc_act *a = L->act;
@@ -1614,12 +1618,12 @@ static int act_select_blocked(interp_locals_t *L, uint32_t scope) {
                     || act_nested(img, a, scope, zbc_act_site(img, a, s2)->scope));
         uint32_t ci = act_cone_of(img, a, member);
         const zbc_actnode *n = zbc_act_node(img, a, member);
-        if (dup || ci == ACT_NONE || n->n_picks || act_addr_quads(img, n)) continue;
+        if (dup || ci == ACT_NONE || act_addr_quads(img, n)) continue;
         const zbc_actcone *cone = zbc_act_cone(img, a, ci);
         uint32_t nv = cone->n_vars, nc = cone->n_cons, npin = 0, nadd = 0;
         uint8_t *en = (uint8_t *)calloc(nc + 1, 1);
-        uint32_t *pin_var = (uint32_t *)calloc(nv + 1, sizeof(uint32_t));
-        int64_t *pin_val = (int64_t *)calloc(nv + 1, sizeof(int64_t));
+        uint32_t *pin_var = (uint32_t *)calloc(2 * nv + 2, sizeof(uint32_t));
+        int64_t *pin_val = (int64_t *)calloc(2 * nv + 2, sizeof(int64_t));
         int64_t *vals = (int64_t *)calloc(nv + 1, sizeof(int64_t));
         const void **adds = (const void **)calloc(nc + 2, sizeof(void *));
         rc = -1;
@@ -1636,6 +1640,10 @@ static int act_select_blocked(interp_locals_t *L, uint32_t scope) {
                 pin_var[npin] = i;
                 pin_val[npin++] = act_domain_value(pv, v);
             }
+            if (n->n_picks) {
+                rc = act_select_unfed(L, member, ci, en, pin_var, pin_val, npin);
+                goto next;
+            }
             for (uint32_t i = 0; i < nc; i++)
                 if (en[i]) adds[nadd++] = zbc_act_blob(img, zbc_act_con(img, cone->con0 + i)->blob_off);
             if (r->apart) adds[nadd++] = r->apart;
@@ -1643,6 +1651,7 @@ static int act_select_blocked(interp_locals_t *L, uint32_t scope) {
                                      pin_var, pin_val, npin, 0, vals, nv);
             rc = sr == ZBC_SOLVER_OK ? 0 : sr == ZBC_SOLVER_UNSAT ? 1 : -1;
         }
+    next:
         free(en); free(pin_var); free(pin_val); free(vals); free(adds);
     }
     memcpy(r->committed, b8, nn); memcpy(r->started, b8 + nn, nn);
@@ -2103,6 +2112,68 @@ static uint32_t act_shape_next(interp_locals_t *L, const zbc_actpick *pk, uint64
     if (p != ACT_NONE) r->infer_tried[p] = r->infer_on[p] = 1;
     free(left);
     return p;
+}
+
+/* pyvm Activation._blocked for a buffer input (3.1c-2), probed by
+ * act_select_blocked: node `member` (cone `ci`, constraints `en`, pins
+ * [0..npin), room for its pick's) is fed when a completed object of its
+ * pick's pools satisfies it, else when act_shape_next finds a producer to
+ * infer for it. The inference state is put back. Not yet: pyvm's "none
+ * inside an atomic block" (11.3.7). 1: unfed; 0: fed; -1 on an error. */
+static int act_select_unfed(interp_locals_t *L, uint32_t member, uint32_t ci,
+                            const uint8_t *en, uint32_t *pin_var, int64_t *pin_val,
+                            uint32_t npin) {
+    const zbc_image_t *img = L->img;
+    const zbc_act *a = L->act;
+    zbc_actrun_t *r = L->ar;
+    const zbc_actcone *cone = zbc_act_cone(img, a, ci);
+    const zbc_actpick *pk = &img->actpicks[zbc_act_node(img, a, member)->pick0];
+    const uint32_t *pp = zbc_act_list(img, pk->pool0), *ps = zbc_act_list(img, pk->slot0);
+    uint32_t sel = ACT_NONE, nn = a->n_nodes;
+    for (uint32_t i = 0; i < cone->n_vars; i++) {
+        const zbc_actvar *v = zbc_act_var(img, cone->var0 + i);
+        if (v->node == member && v->slot == pk->sel_slot) sel = i;
+    }
+    if (sel == ACT_NONE) return 0;
+    int64_t *vals = (int64_t *)calloc(cone->n_vars + 1, sizeof(int64_t));
+    uint8_t *b8 = (uint8_t *)malloc(2 * (size_t)nn + 1);
+    int rc = -1;
+    if (!vals || !b8) goto out;
+    rc = 1;
+    for (uint32_t b = 0; b < r->n_bobj && rc == 1; b++) {
+        const struct act_bobj_s *o = &r->bobj[b];
+        int in = 0;
+        for (uint32_t k = 0; k < pk->n_pools && !in; k++) in = pp[2 * k + 1] == o->pid;
+        if (!in) continue;
+        uint32_t m = npin;
+        pin_var[m] = sel;
+        pin_val[m++] = act_domain_value(o->pid, zbc_act_var(img, cone->var0 + sel));
+        for (uint32_t s = 0; s < pk->n_slots && s < o->nval; s++)
+            for (uint32_t i = 0; i < cone->n_vars; i++) {
+                const zbc_actvar *v = zbc_act_var(img, cone->var0 + i);
+                if (v->node == member && v->slot == ps[s]) {
+                    pin_var[m] = i;
+                    pin_val[m++] = act_domain_value(r->bval[o->val0 + s], v);
+                    break;
+                }
+            }
+        int sr = act_cone_try(L, ci, en, pin_var, pin_val, m, 0, vals);
+        rc = sr == ZBC_SOLVER_OK ? 0 : sr == ZBC_SOLVER_UNSAT ? 1 : -1;
+    }
+    if (rc != 1) goto out;
+    const zbc_actpick *spk = act_shape_pick(L, member);
+    if (!spk) goto out;
+    memcpy(b8, r->infer_on, nn); memcpy(b8 + nn, r->infer_tried, nn);
+    uint32_t n_bpin = r->n_bpin, node = L->node;
+    L->node = member;
+    uint32_t p = act_shape_next(L, spk, 0, pk, ci, en, pin_var, pin_val, npin);
+    L->node = node;
+    r->n_bpin = n_bpin;
+    memcpy(r->infer_on, b8, nn); memcpy(r->infer_tried, b8 + nn, nn);
+    rc = p == ACT_NONE;
+out:
+    free(vals); free(b8);
+    return rc;
 }
 
 /* pyvm Activation.solve's pick branch: a buffer input no bind connects
