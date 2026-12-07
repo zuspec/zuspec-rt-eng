@@ -1526,11 +1526,16 @@ int zbrt_report(zbrt_t *e, const char *kind, uint64_t t_fs, const char *js,
         zbc_ev_key(s, "in_flight");
         zbc_ev_list(s, nl);
         for (uint32_t i = 0; i < nl; i++) {
-            zbc_ev_map(s, 2);
+            const char *inf = st->live[i].infer_for;
+            zbc_ev_map(s, inf[0] ? 3 : 2);
             zbc_ev_key(s, "stim");
             zbc_ev_str(s, st->live[i].stim, strlen(st->live[i].stim));
             zbc_ev_key(s, "type");
             zbc_ev_str(s, st->live[i].type, strlen(st->live[i].type));
+            if (inf[0]) {
+                zbc_ev_key(s, "inferred_for");
+                zbc_ev_str(s, inf, strlen(inf));
+            }
         }
         zbc_ev_key(s, "stim");
         if (ns) zbc_ev_str(s, sus[0], strlen(sus[0])); else zbc_ev_null(s);

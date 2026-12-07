@@ -138,6 +138,13 @@ typedef struct interp_locals_s {
      * whether it is an action run, in the host's in-flight list. */
     char                   stim[ZBC_STIM_MAX];
     int                    action;
+    /* 3.1c: an inferred node's frame: the stimulus id of the action it is
+     * inferred for (pyvm Frame.inferred_for; "" none); whether its action
+     * event is out; and, in the frame that runs one, the inferred node and
+     * its site (ACT_NONE: none) for the child's init to read. */
+    char                   infer_for[ZBC_STIM_MAX];
+    int                    act_started;
+    uint32_t               infer_node, infer_site;
     /* The register and local files, sized for the coroutine (verify_coro). */
     uint32_t           nregs, nlocals;
     uint64_t          *regs;
@@ -905,6 +912,7 @@ static void stim_live_add(zbc_stims_t *s, const interp_locals_t *L) {
         s->cap_live = cap;
     }
     memcpy(s->live[s->n_live].stim, L->stim, sizeof(L->stim));
+    memcpy(s->live[s->n_live].infer_for, L->infer_for, sizeof(L->infer_for));
     {   /* its action type, as pyvm's flight `type` (coro name) */
         const char *nm = zbc_image_str(L->img, L->coro->name);
         snprintf(s->live[s->n_live].type, ZBC_STIM_MAX, "%s", nm ? nm : "");
@@ -954,6 +962,41 @@ static void frame_stim(interp_locals_t *L, const interp_locals_t *P, int is_root
         memcpy(L->stim, P->stim, sizeof(L->stim));
     }
     if (L->action) stim_live_add(s, L);
+}
+
+/* 3.1c (pyvm ops_orch._inferred_child): an inferred node's frame L, run
+ * by P, is inferred for the owner of its site: P's own action, or one not
+ * entered yet, by the id its next traversal will have. */
+static void infer_for_stim(interp_locals_t *L, const interp_locals_t *P) {
+    const zbc_actsite *st = zbc_act_site(L->img, L->act, P->infer_site);
+    uint32_t owner = st ? st->owner : ACT_NONE;
+    if (owner == P->node || owner == ACT_NONE) {
+        memcpy(L->infer_for, P->stim, sizeof(L->infer_for));
+    } else {
+        const zbc_actnode *nd = zbc_act_node(L->img, L->act, owner);
+        snprintf(L->infer_for, sizeof(L->infer_for), "%s.%s#%u", L->ar->stim,
+                 nd ? zbc_image_act_str(L->img, nd->path) : "?",
+                 L->ar->visits[owner]);
+    }
+}
+
+/* pyvm _run_frame_ev: an action frame's start event, on its first run. */
+static void ev_action(interp_locals_t *L) {
+    zbc_ev_sink_t *s = L->host->events;
+    const char *nm = zbc_image_str(L->img, L->coro->name);
+    zbc_ev_begin(s, "action", L->ev_id, L->coro->src_ref);
+    zbc_ev_map(s, L->infer_for[0] ? 4 : 3);
+    zbc_ev_key(s, "stim");
+    zbc_ev_str(s, L->stim, strlen(L->stim));
+    zbc_ev_key(s, "type");
+    zbc_ev_str(s, nm ? nm : "", nm ? strlen(nm) : 0);
+    zbc_ev_key(s, "phase");
+    zbc_ev_str(s, "start", 5);
+    if (L->infer_for[0]) {
+        zbc_ev_key(s, "inferred_for");
+        zbc_ev_str(s, L->infer_for, strlen(L->infer_for));
+    }
+    zbc_ev_end(s);
 }
 
 static void frame_stim_end(interp_locals_t *L) {
@@ -3380,6 +3423,11 @@ zsp_frame_t *zbc_interp_task(zsp_timebase_t *tb, zsp_thread_t *thread,
                 ? zsp_frame_locals(ret->prev, interp_locals_t) : NULL;
             L->stim[0] = 0;
             L->action = 0;
+            L->infer_for[0] = 0;
+            L->act_started = 0;
+            L->infer_node = L->infer_site = ACT_NONE;
+            if (P && L->is_node && L->ar && P->infer_node == L->node)
+                infer_for_stim(L, P);
             if (is_root || P) frame_stim(L, P, is_root);
         }
         memset(L->slots, 0, 8u * (nregs + nlocals));
@@ -3428,6 +3476,10 @@ resume:
 
     L->resume_pc = L->pc;
     const uint32_t evm = ev_mask(L);
+    if (L->action && !L->act_started) {
+        L->act_started = 1;
+        if (evm & ZBC_EV_ACTION) ev_action(L);
+    }
     int dbg_reentry = 1;
     for (;;) {
         if (L->steps-- == 0) {
@@ -3889,12 +3941,16 @@ resume:
                     L->call_ret_reg = -1;
                     L->resuming_call = 1;
                     L->invoke_yield = 1;
-                    return zsp_timebase_call(thread, &zbc_interp_task,
+                    L->infer_node = p;
+                    L->infer_site = psite;
+                    zsp_frame_t *cf = zsp_timebase_call(thread, &zbc_interp_task,
                                              L->img, (int)target, (zbc_result_t *)0,
                                              L->obj, obase, L->spawn_budget, L->host,
                                              child_seed(L, target),
                                              (const uint64_t *)0, (uint32_t)0, L->run, 0,
                                              L->act, p | ACT_NODE_FRAME, ccomp, L->ar);
+                    L->infer_node = L->infer_site = ACT_NONE;
+                    return cf;
                 }
                 if (src != ZBC_OK) return halt(thread, L, src, in->op, 0);
                 /* The solve chose the node's instance (comp_slot, P4.10d2). */

@@ -333,7 +333,8 @@ int      zbc_dbg_frame(const zbc_dbg_t *d, uint32_t frame_id, zbc_dbg_frame_t *o
 typedef struct zbc_stims_s {
     struct zbc_stim_cnt_s { char key[ZBC_STIM_MAX]; uint32_t k; } *cnt;
     uint32_t     n_cnt, cap_cnt;
-    struct zbc_stim_live_s { char stim[ZBC_STIM_MAX], type[ZBC_STIM_MAX];
+    struct zbc_stim_live_s { char stim[ZBC_STIM_MAX], type[ZBC_STIM_MAX],
+                             infer_for[ZBC_STIM_MAX];
                              const void *host, *frame; } *live;
     uint32_t     n_live, cap_live;
     /* A11b2 (pyvm Activation addr_live / addr_history): who claimed which
