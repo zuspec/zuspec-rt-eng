@@ -669,6 +669,7 @@ uint32_t zbc_dbg_frames(const zbc_dbg_t *d, uint32_t thread_id, zbc_dbg_frame_t 
 /* zbc_actscope.kind (ScopeKind order) */
 #define ACT_KIND_PARALLEL 2u
 #define ACT_KIND_SCHEDULE 3u
+#define ACT_KIND_ATOMIC 4u
 #define ACT_KIND_SELECT_BRANCH 5u   /* .. IF_THEN, IF_ELSE, MATCH_CASE, */
 #define ACT_KIND_LOOP_BODY 9u       /* LOOP_BODY: the committing kinds */
 
@@ -1146,6 +1147,28 @@ static uint32_t act_scope_base(const zbc_image_t *img, const zbc_act *a, uint32_
     for (uint32_t c = 0; c < a->n_scopes; c++)
         if (zbc_act_scope(img, a, c)->node == node) return c;
     return ACT_NONE;
+}
+
+static int act_site_atomic(const zbc_image_t *img, const zbc_act *a, uint32_t s);
+
+/* pyvm Activation._in_atomic: node `q`, traversed (not inferred: an
+ * inferred node and its chain run before the block), is in an atomic
+ * block, where nothing is inferred (11.3.7). */
+static int act_in_atomic(const zbc_image_t *img, const zbc_act *a, const zbc_actrun_t *r,
+                         uint32_t q) {
+    if (q >= a->n_nodes || zbc_act_node(img, a, q)->infer0 != ACT_NONE) return 0;
+    return act_site_atomic(img, a, r->site_of[q]);
+}
+
+/* Site `s` is in an atomic block (pyvm: any of its site_chain atomic). */
+static int act_site_atomic(const zbc_image_t *img, const zbc_act *a, uint32_t s) {
+    if (s >= a->n_sites) return 0;
+    uint32_t sc = zbc_act_site(img, a, s)->scope;
+    for (uint32_t d = 0; sc < a->n_scopes && d <= a->n_scopes; d++) {
+        if (zbc_act_scope(img, a, sc)->kind == ACT_KIND_ATOMIC) return 1;
+        sc = zbc_act_scope(img, a, sc)->parent;
+    }
+    return 0;
 }
 
 /* pyvm Activation.scope_live: no block from `scope` out is one that commits
@@ -1628,7 +1651,7 @@ out:
 static const uint32_t *act_addr_quads(const zbc_image_t *img, const zbc_actnode *n);
 static int act_select_unfed(interp_locals_t *L, uint32_t member, uint32_t ci,
                             const uint8_t *en, uint32_t *pin_var, int64_t *pin_val,
-                            uint32_t npin);
+                            uint32_t npin, uint32_t site);
 static int act_select_blocked(interp_locals_t *L, uint32_t scope) {
     const zbc_image_t *img = L->img;
     const zbc_act *a = L->act;
@@ -1684,7 +1707,7 @@ static int act_select_blocked(interp_locals_t *L, uint32_t scope) {
                 pin_val[npin++] = act_domain_value(pv, v);
             }
             if (n->n_picks) {
-                rc = act_select_unfed(L, member, ci, en, pin_var, pin_val, npin);
+                rc = act_select_unfed(L, member, ci, en, pin_var, pin_val, npin, s);
                 goto next;
             }
             for (uint32_t i = 0; i < nc; i++)
@@ -2859,11 +2882,11 @@ static uint32_t act_shape_next(interp_locals_t *L, const zbc_actpick *pk, uint64
  * act_select_blocked: node `member` (cone `ci`, constraints `en`, pins
  * [0..npin), room for its pick's) is fed when a completed object of its
  * pick's pools satisfies it, else when act_shape_next finds a producer to
- * infer for it. The inference state is put back. Not yet: pyvm's "none
- * inside an atomic block" (11.3.7). 1: unfed; 0: fed; -1 on an error. */
+ * infer for it, unless its site `site` is in an atomic block (11.3.7). The inference
+ * state is put back. 1: unfed; 0: fed; -1 on an error. */
 static int act_select_unfed(interp_locals_t *L, uint32_t member, uint32_t ci,
                             const uint8_t *en, uint32_t *pin_var, int64_t *pin_val,
-                            uint32_t npin) {
+                            uint32_t npin, uint32_t site) {
     const zbc_image_t *img = L->img;
     const zbc_act *a = L->act;
     zbc_actrun_t *r = L->ar;
@@ -2901,7 +2924,9 @@ static int act_select_unfed(interp_locals_t *L, uint32_t member, uint32_t ci,
         int sr = act_cone_try(L, ci, en, pin_var, pin_val, m, 0, vals);
         rc = sr == ZBC_SOLVER_OK ? 0 : sr == ZBC_SOLVER_UNSAT ? 1 : -1;
     }
-    if (rc != 1) goto out;
+    if (rc != 1 || (zbc_act_node(img, a, member)->infer0 == ACT_NONE
+                     && act_site_atomic(img, a, site)))
+        goto out;
     const zbc_actpick *spk = act_shape_pick(L, member);
     if (!spk) goto out;
     memcpy(b8, r->infer_on, nn); memcpy(b8 + nn, r->infer_tried, nn);
@@ -2917,6 +2942,78 @@ static int act_select_unfed(interp_locals_t *L, uint32_t member, uint32_t ci,
 out:
     free(vals); free(b8);
     return rc;
+}
+
+/* pyvm Activation.atomic_infer (M9a7): entry to atomic block `scope`. What
+ * a traversal of it needs inferred runs now, before the block, never inside
+ * it (11.3.7): the first traversal (in site order) whose buffer input no
+ * completed object fits gets its next inferred producer (the rest of its
+ * arrangement first), returned to run before the block is entered again.
+ * One an explicit action earlier in the block may feed (a write to one of
+ * its pools) is left to its own solve. ACT_NONE: nothing to run. Not yet:
+ * pyvm's state inputs (_unfed's state part). */
+static uint32_t act_atomic_infer(interp_locals_t *L, uint32_t scope, uint64_t seed) {
+    const zbc_image_t *img = L->img;
+    const zbc_act *a = L->act;
+    zbc_actrun_t *r = L->ar;
+    uint32_t res = ACT_NONE;
+    for (uint32_t s = 0; s < a->n_sites && res == ACT_NONE; s++) {
+        const zbc_actsite *st = zbc_act_site(img, a, s);
+        uint32_t c = st->target;
+        if (st->scope != scope || c >= a->n_nodes) continue;
+        const zbc_actnode *n = zbc_act_node(img, a, c);
+        uint32_t ci = act_cone_of(img, a, c);
+        if (n->infer0 != ACT_NONE || ci == ACT_NONE || !n->n_picks) continue;
+        const zbc_actpick *pk = &img->actpicks[n->pick0];
+        const zbc_actpick *spk = act_shape_pick(L, c);
+        if (!spk) continue;
+        const uint32_t *pp = zbc_act_list(img, pk->pool0);
+        int fed = 0;
+        for (uint32_t s2 = 0; s2 < s && !fed; s2++) {
+            const zbc_actsite *o = zbc_act_site(img, a, s2);
+            if (o->scope != scope || o->target >= a->n_nodes) continue;
+            const zbc_actnode *on = zbc_act_node(img, a, o->target);
+            for (uint32_t k = 0; k < on->n_bwrites && !fed; k++) {
+                const zbc_actwrite *x = zbc_act_write(img, on->bwrite0 + k);
+                uint32_t p = act_pool_for(img, x->pool0, x->n_pools, L->comp);
+                for (uint32_t j = 0; j < pk->n_pools && !fed; j++) fed = pp[2 * j + 1] == p;
+            }
+        }
+        if (fed) continue;
+        if (act_sq_pending(r, c)) {
+            res = act_sq_pop(r, act_sq_of(r, c, 0));
+            continue;
+        }
+        const zbc_actcone *cone = zbc_act_cone(img, a, ci);
+        uint32_t nv = cone->n_vars, nc = cone->n_cons, npin = 0;
+        uint8_t *en = (uint8_t *)calloc(nc + 1, 1);
+        uint32_t *pin_var = (uint32_t *)calloc(2 * nv + 2, sizeof(uint32_t));
+        int64_t *pin_val = (int64_t *)calloc(2 * nv + 2, sizeof(int64_t));
+        if (en && pin_var && pin_val) {
+            for (uint32_t i = 0; i < nc; i++)
+                en[i] = (uint8_t)act_in_force(img, a, r, zbc_act_con(img, cone->con0 + i), c, s);
+            for (uint32_t i = 0; i < nv; i++) {
+                const zbc_actvar *v = zbc_act_var(img, cone->var0 + i);
+                uint64_t pv = 0;
+                if (v->busy_pool != ACT_NONE) {
+                    if (r->committed[v->node]) continue;
+                    pv = act_busy(img, a, r, v->busy_pool, v->node, (v->flags & 4u) != 0);
+                } else if (!act_pin(L, v, c, 1, &pv)) continue;
+                pin_var[npin] = i;
+                pin_val[npin++] = act_domain_value(pv, v);
+            }
+            /* no completed object fits (inside the block nothing is
+             * inferred, so act_select_unfed only looks at those) */
+            if (act_select_unfed(L, c, ci, en, pin_var, pin_val, npin, s) == 1) {
+                uint32_t node = L->node;
+                L->node = c;
+                res = act_shape_next(L, spk, seed, pk, ci, en, pin_var, pin_val, npin);
+                L->node = node;
+            }
+        }
+        free(en); free(pin_var); free(pin_val);
+    }
+    return res;
 }
 
 /* pyvm Activation.solve's pick branch: a buffer input no bind connects
@@ -2941,9 +3038,10 @@ static int act_pick(interp_locals_t *L, uint32_t ci, const uint8_t *en,
         if (v->node == node && v->slot == pk->sel_slot) sel = i;
     }
     if (sel == ACT_NONE) return ZBC_ERR_SOLVE_FAIL;
-    if (act_sq_pending(r, node)) {
-        /* pyvm G4b: the rest of its arrangement runs first (not yet
-         * dropped inside an atomic block, 3.1d-2) */
+    int atomic = act_in_atomic(img, a, r, node);
+    if (act_sq_pending(r, node) && !atomic) {
+        /* pyvm G4b: the rest of its arrangement runs first (none inside
+         * an atomic block: act_atomic_infer ran it before) */
         uint32_t p = act_sq_pop(r, act_sq_of(r, node, 0));
         if (p != ACT_NONE) { r->infer_run = p; return ACT_INFER_RUN; }
     }
@@ -3009,7 +3107,8 @@ static int act_pick(interp_locals_t *L, uint32_t ci, const uint8_t *en,
     /* ... so an inferred producer runs first (M9a3); none left: say so */
     const zbc_actpick *spk = act_shape_pick(L, node);
     if (spk) {
-        uint32_t p = act_shape_next(L, spk, seed, pk, ci, en, pin_var, pin_val, npin);
+        uint32_t p = atomic ? ACT_NONE
+            : act_shape_next(L, spk, seed, pk, ci, en, pin_var, pin_val, npin);
         if (p != ACT_NONE) {
             r->infer_run = p;
             rc = ACT_INFER_RUN;
@@ -4146,6 +4245,46 @@ void zbc_files_close_all(void) {
     f_n = 0;
 }
 
+/* pyvm _run_inferred: run inferred node `p` to completion from the
+ * instruction at L->pc (op `op`), which runs again after it (no pc++). */
+static zsp_frame_t *act_run_inferred(zsp_thread_t *thread, interp_locals_t *L,
+                                     uint32_t p, int op) {
+    const zbc_act *a = L->act;
+    uint32_t psite = ACT_NONE, target = ACT_NONE;
+    const zbc_actnode *pn = zbc_act_node(L->img, a, p);
+    const char *ty = zbc_image_act_str(L->img, pn->type);
+    for (uint32_t s = 0; s < a->n_sites; s++)
+        if (zbc_act_site(L->img, a, s)->target == p) { psite = s; break; }
+    for (uint32_t i = 0; ty && i < L->img->entry_count; i++)
+        if (L->img->entries[i].kind == ZBC_ENTRY_ACTION
+                && L->img->entries[i].qname
+                && zbc_image_str(L->img, L->img->entries[i].qname)
+                && !strcmp(zbc_image_str(L->img, L->img->entries[i].qname), ty)) {
+            target = L->img->entries[i].coro;
+            break;
+        }
+    if (psite == ACT_NONE || target >= L->img->coro_count)
+        return halt(thread, L, ZBC_ERR_SOLVE_FAIL, op, 0);
+    act_enter_node(L->img, a, L->ar, p, psite);
+    uint32_t obase = L->base - zbc_act_node(L->img, a, L->node)->base + pn->base;
+    uint32_t ccomp = pn->n_comp != 1 ? COMP_UNCHOSEN
+        : L->comp >= COMP_UNCHOSEN ? L->comp
+        : L->comp + zbc_act_list(L->img, pn->comp0)[0];
+    L->call_ret_reg = -1;
+    L->resuming_call = 1;
+    L->invoke_yield = 1;
+    L->infer_node = p;
+    L->infer_site = psite;
+    zsp_frame_t *cf = zsp_timebase_call(thread, &zbc_interp_task,
+                             L->img, (int)target, (zbc_result_t *)0,
+                             L->obj, obase, L->spawn_budget, L->host,
+                             child_seed(L, target),
+                             (const uint64_t *)0, (uint32_t)0, L->run, 0,
+                             L->act, p | ACT_NODE_FRAME, ccomp, L->ar);
+    L->infer_node = L->infer_site = ACT_NONE;
+    return cf;
+}
+
 zsp_frame_t *zbc_interp_task(zsp_timebase_t *tb, zsp_thread_t *thread,
                              int idx, va_list *args) {
     zsp_frame_t *ret = thread->leaf;
@@ -4717,6 +4856,14 @@ resume:
                 uint32_t sc = sb + (uint32_t)in->imm;
                 if (sb != ACT_NONE && sc < L->act->n_scopes) {
                     act_enter_scope(L->img, L->act, L->ar, sc);
+                    if (zbc_act_scope(L->img, L->act, sc)->kind == ACT_KIND_ATOMIC) {
+                        /* M9a7: what the atomic block needs inferred runs
+                         * before it (11.3.7); then the block is entered again */
+                        if (!L->obj) return halt(thread, L, ZBC_ERR_NO_OBJ, in->op, 0);
+                        L->seed_state = lcg_next(L->seed_state);
+                        uint32_t p = act_atomic_infer(L, sc, L->seed_state);
+                        if (p != ACT_NONE) return act_run_inferred(thread, L, p, in->op);
+                    }
                     /* A parallel whose branches lock the same pools draws a
                      * seed and chooses their footprints (P4.10e2). */
                     if (L->ar->par[sc].n_shared) {
@@ -4744,41 +4891,9 @@ resume:
                 if (src == ACT_INFER_RUN) {
                     /* pyvm _run_inferred: run the inferred node to completion,
                      * then this SOLVE_NODE again (no pc++) */
-                    const zbc_act *a = L->act;
-                    uint32_t p = L->ar->infer_run, psite = ACT_NONE, target = ACT_NONE;
+                    uint32_t p = L->ar->infer_run;
                     L->ar->infer_run = ACT_NONE;
-                    const zbc_actnode *pn = zbc_act_node(L->img, a, p);
-                    const char *ty = zbc_image_act_str(L->img, pn->type);
-                    for (uint32_t s = 0; s < a->n_sites; s++)
-                        if (zbc_act_site(L->img, a, s)->target == p) { psite = s; break; }
-                    for (uint32_t i = 0; ty && i < L->img->entry_count; i++)
-                        if (L->img->entries[i].kind == ZBC_ENTRY_ACTION
-                                && L->img->entries[i].qname
-                                && zbc_image_str(L->img, L->img->entries[i].qname)
-                                && !strcmp(zbc_image_str(L->img, L->img->entries[i].qname), ty)) {
-                            target = L->img->entries[i].coro;
-                            break;
-                        }
-                    if (psite == ACT_NONE || target >= L->img->coro_count)
-                        return halt(thread, L, ZBC_ERR_SOLVE_FAIL, in->op, 0);
-                    act_enter_node(L->img, a, L->ar, p, psite);
-                    uint32_t obase = L->base - zbc_act_node(L->img, a, L->node)->base + pn->base;
-                    uint32_t ccomp = pn->n_comp != 1 ? COMP_UNCHOSEN
-                        : L->comp >= COMP_UNCHOSEN ? L->comp
-                        : L->comp + zbc_act_list(L->img, pn->comp0)[0];
-                    L->call_ret_reg = -1;
-                    L->resuming_call = 1;
-                    L->invoke_yield = 1;
-                    L->infer_node = p;
-                    L->infer_site = psite;
-                    zsp_frame_t *cf = zsp_timebase_call(thread, &zbc_interp_task,
-                                             L->img, (int)target, (zbc_result_t *)0,
-                                             L->obj, obase, L->spawn_budget, L->host,
-                                             child_seed(L, target),
-                                             (const uint64_t *)0, (uint32_t)0, L->run, 0,
-                                             L->act, p | ACT_NODE_FRAME, ccomp, L->ar);
-                    L->infer_node = L->infer_site = ACT_NONE;
-                    return cf;
+                    return act_run_inferred(thread, L, p, in->op);
                 }
                 if (src != ZBC_OK) return halt(thread, L, src, in->op, 0);
                 /* The solve chose the node's instance (comp_slot, P4.10d2). */
