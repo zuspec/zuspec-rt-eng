@@ -227,3 +227,36 @@ done:
     free(ctx_buf);
     return rc;
 }
+
+struct zbc_solver_ctx_s { void *ctx, *ba, *buf; };
+
+zbc_solver_ctx_t *zbc_solver_ctx_open(const void *base, const void *const *adds,
+                                      uint32_t n_adds, int *rc) {
+    *rc = ZBC_SOLVER_FAIL;
+    if (!dvs_solver_create || (n_adds && !dvs_solver_add_constraint)) return NULL;
+    zbc_solver_ctx_t *h = (zbc_solver_ctx_t *)calloc(1, sizeof(*h));
+    if (!h) return NULL;
+    h->buf = malloc(ZBC_SOLVER_CTX_SIZE);
+    h->ba = h->buf ? dvs_block_alloc_create(NULL, ZBC_SOLVER_CTX_SIZE) : NULL;
+    h->ctx = h->ba ? dvs_solver_create(h->buf, ZBC_SOLVER_CTX_SIZE, h->ba) : NULL;
+    int crc = h->ctx ? dvs_solver_compile(h->ctx, (void *)base) : -1;
+    for (uint32_t i = 0; i < n_adds && crc == 0; i++)
+        crc = dvs_solver_add_constraint(h->ctx, (void *)adds[i]);
+    if (crc != 0) {
+        if (crc == -2) *rc = ZBC_SOLVER_UNSAT;
+        zbc_solver_ctx_close(h);
+        return NULL;
+    }
+    *rc = ZBC_SOLVER_OK;
+    return h;
+}
+
+void *zbc_solver_ctx(zbc_solver_ctx_t *h) { return h ? h->ctx : NULL; }
+
+void zbc_solver_ctx_close(zbc_solver_ctx_t *h) {
+    if (!h) return;
+    if (h->ctx) dvs_solver_destroy(h->ctx);
+    if (h->ba) dvs_block_alloc_destroy(h->ba);
+    free(h->buf);
+    free(h);
+}
