@@ -2202,6 +2202,34 @@ out:
     return rc;
 }
 
+/* Whether hidden node `p`'s claims can be granted now (pyvm
+ * shape_infer `_grantable`): its cone solved alone, all its constraints
+ * in force, with what `_pin` fixes at its own solve pinned. */
+static int act_grantable(interp_locals_t *L, uint32_t p, uint64_t seed) {
+    const zbc_image_t *img = L->img;
+    const zbc_act *a = L->act;
+    uint32_t cp = act_cone_of(img, a, p);
+    if (cp == ACT_NONE || !zbc_act_node(img, a, p)->n_claims) return 1;
+    const zbc_actcone *c = zbc_act_cone(img, a, cp);
+    uint8_t *en = (uint8_t *)malloc(c->n_cons + 1);
+    uint32_t *pv = (uint32_t *)calloc(c->n_vars + 1, sizeof(uint32_t));
+    int64_t *pl = (int64_t *)calloc(c->n_vars + 1, sizeof(int64_t));
+    int64_t *sol = (int64_t *)calloc(c->n_vars + 1, sizeof(int64_t));
+    int ok = 1;
+    if (en && pv && pl && sol) {
+        memset(en, 1, c->n_cons + 1);
+        uint32_t np = 0;
+        for (uint32_t i = 0; i < c->n_vars; i++) {
+            const zbc_actvar *v = zbc_act_var(img, c->var0 + i);
+            uint64_t x;
+            if (act_pin(L, v, p, 1, &x)) { pv[np] = i; pl[np++] = act_domain_value(x, v); }
+        }
+        ok = act_cone_try(L, cp, en, pv, pl, np, seed, sol) == ZBC_SOLVER_OK;
+    }
+    free(en); free(pv); free(pl); free(sol);
+    return ok;
+}
+
 /* 3.1d-1d-3: dv-solve's arrangement (dvs_arrange.h), weak as the solver's
  * (zbc_solver.c): NULL dvs_arrange_new keeps act_shape_probe. */
 typedef struct { uint32_t tid, port; } act_arr_port_t;
@@ -2757,14 +2785,21 @@ static uint32_t act_shape_next(interp_locals_t *L, const zbc_actpick *pk, uint64
         uint32_t at = 0;   /* the frame's instance, else the first */
         for (uint32_t g = 0, j = 0; g < pk->n_infer; g++, j += 2 + b[j + 1])
             if (b[j] == inst) at = j;
+        /* a producer whose claims cannot be granted now is left out
+         * (pyvm `_runnable`; its state-input part not ported) */
+        uint32_t *run = (uint32_t *)calloc(b[at + 1] + 1, sizeof(uint32_t)), nr = 0;
+        if (!run) return ACT_NONE;
+        for (uint32_t x = 0; x < b[at + 1]; x++)
+            if (act_grantable(L, b[at + 2 + x], seed)) run[nr++] = b[at + 2 + x];
         act_plan_t pl = {0};
         int rc = -1;
         for (int growth = 0; growth < 2; growth++) {
             act_plan_free(&pl);
             rc = act_arrange_in(L, cpk, ci, en, pin_var, pin_val, npin, seed, b[at],
-                                b + at + 2, b[at + 1], growth, &pl);
+                                run, nr, growth, &pl);
             if (rc != 4) break;   /* DVS_ARR_SOLVE_DEEPER: by path */
         }
+        free(run);
         if (getenv("ZBC_SHAPE_DUMP")) act_plan_dump(&pl, L->node, rc);
         if (rc >= 0) {
             if (rc != 0) act_plan_free(&pl);   /* none: pyvm says so, no probe */
