@@ -110,11 +110,12 @@ static int act_reads_list(const zbc_image_t *img) {
     return 0;
 }
 
-/* A node of img's activations carries address claims on buffer objects
- * (actnode addr0 carry lists, bug 29), which the C engine does not run yet.
+/* A node of img's activations carries address claims in a way the C engine
+ * does not run yet (actnode addr0 carry lists, bug 29): through a relay
+ * (flow carry), to a bound consumer (carry bind), or on a state output.
  * Refused rather than run with claims that may overlap; transparent claims
- * (zbc_interp.c act_apart, A9b1) and contiguous ones (act_addr_place, A9b2)
- * run. */
+ * (zbc_interp.c act_apart, A9b1), contiguous ones (act_addr_place, A9b2)
+ * and those buffer outputs carry (act_output_allocs) run. */
 static int act_claims_addrs(const zbc_image_t *img) {
     const zbc_acttab *t = img->acttab;
     if (!t) return 0;
@@ -130,10 +131,18 @@ static int act_claims_addrs(const zbc_image_t *img) {
             j += 4 + 2 * img->actlist[j + 3];
         }
         if (j > t->n_u32) return 1;
-        /* then carry, flow-carry and carry-bind counts */
+        /* then the carry list: k, k (quad index, output ref); a ref naming
+         * a state output is refused */
+        if (j >= t->n_u32) continue;
+        uint32_t k = img->actlist[j++];
+        if (j + 2 * k > t->n_u32) return 1;
+        const zbc_actnode *nd = &img->actnodes[i];
+        for (uint32_t c = 0; c < k; c++, j += 2)
+            for (uint32_t s = 0; s < nd->n_swrites; s++)
+                if (zbc_act_write(img, nd->swrite0 + s)->ref == img->actlist[j + 1]) return 1;
+        /* then flow-carry and carry-bind counts */
         if (j < t->n_u32 && img->actlist[j]) return 1;
         if (j + 1 < t->n_u32 && img->actlist[j + 1]) return 1;
-        if (j + 2 < t->n_u32 && img->actlist[j + 2]) return 1;
     }
     return 0;
 }
