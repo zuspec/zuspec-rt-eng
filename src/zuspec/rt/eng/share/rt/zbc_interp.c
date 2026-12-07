@@ -672,6 +672,36 @@ uint32_t zbc_dbg_frames(const zbc_dbg_t *d, uint32_t thread_id, zbc_dbg_frame_t 
 #define ACT_KIND_SELECT_BRANCH 5u   /* .. IF_THEN, IF_ELSE, MATCH_CASE, */
 #define ACT_KIND_LOOP_BODY 9u       /* LOOP_BODY: the committing kinds */
 
+/* 3.1d-1d-2: an activation's shape section (zbc_act shape0, read as be-bc
+ * model.py shapes(): pyvm's tree.shapes, shape_nodes, shape_templates and
+ * the cones' read sets). Lists point into the image's u32 list; names are
+ * string ids. */
+typedef struct act_sport_s {
+    uint32_t field, kind, output, np, nn, nc;
+    const uint32_t *slots, *index;   /* [np] */
+    const uint32_t *names, *rand;    /* [nn] */
+    const uint32_t *cands;           /* [4 * nc]: inst, action, field, flag */
+} act_sport_t;
+typedef struct act_shape_s {
+    uint32_t inst, action, ns, np;
+    const uint32_t *slots;           /* [ns] */
+    act_sport_t *ports;              /* [np] */
+} act_shape_t;
+typedef struct act_snode_s {
+    uint32_t p, k, action, nv, nr, ncomp;
+    const uint8_t *tmpl;             /* the template blob (a dvs problem), or NULL */
+    uint32_t size;
+    const uint32_t *reads;           /* [nr] */
+    const uint32_t *comp;            /* [4 * ncomp]: var, comp slot, width, signed */
+} act_snode_t;
+typedef struct act_shapes_s {
+    int state;                       /* 0 not read, 1 read, -1 bad or none */
+    uint32_t n_shape, n_node, n_cvs;
+    act_shape_t *shape;
+    act_snode_t *node;
+    const uint32_t *cvs;             /* n_cvs read-set groups: cid, nc, nc x (n, ids) */
+} act_shapes_t;
+
 /* The run state of one activation (P4.10d), as pyvm's Activation: per node
  * committed / started / the site it was traversed through, per site fired,
  * per scope entered and when, and per cone its last solution (witness:
@@ -743,7 +773,17 @@ typedef struct zbc_actrun_s {
      * producer is pinned to, so its consumer accepts what it writes. */
     struct act_bpin_s { uint32_t node, slot; uint64_t val; } *bpin;
     uint32_t  n_bpin, cap_bpin;
+    /* 3.1d-1d: the shape section, decoded at first use (act_shapes) */
+    act_shapes_t shp;
+    /* 3.1d-1d-3b (pyvm ShapeInfer.queue/arranged): per consumer arranged
+     * for in its current traversal, its plan and the next item to run;
+     * sq_peek: arrange without keeping the plan (act_select_blocked) */
+    struct act_sq_s *sq;
+    uint32_t  n_sq, cap_sq;
+    uint8_t   sq_peek;
 } zbc_actrun_t;
+
+static void act_sq_free(zbc_actrun_t *r);
 
 static int act_slots_has(const struct act_slots_s *x, uint32_t slot) {
     for (uint32_t i = 0; i < x->n; i++)
@@ -1018,6 +1058,9 @@ static void actrun_release(zbc_actrun_t *r) {
         }
         free(r->par);
         free(r->bobj); free(r->bval); free(r->cl); free(r->ad); free(r->bpin);
+        act_sq_free(r);
+        for (uint32_t i = 0; i < r->shp.n_shape; i++) free(r->shp.shape[i].ports);
+        free(r->shp.shape); free(r->shp.node);
         if (r->mm_state > 0) jfree(&r->mm);
         free(r->attr_held.s); free(r->attr_claimed.s); free(r);
     }
@@ -1908,6 +1951,145 @@ static int act_bpin_add(zbc_actrun_t *r, uint32_t node, uint32_t slot, uint64_t 
     return 1;
 }
 
+/* A cursor over the image's u32 list, as the reader's take(): NULL once
+ * it would run past the list. */
+typedef struct { const uint32_t *l; uint32_t at, end; int bad; } act_take_t;
+
+static const uint32_t *act_take(act_take_t *t, uint32_t n) {
+    if (t->bad || n > t->end - t->at) { t->bad = 1; return NULL; }
+    const uint32_t *x = t->l + t->at;
+    t->at += n;
+    return x;
+}
+
+static uint32_t act_take1(act_take_t *t) {
+    const uint32_t *x = act_take(t, 1);
+    return x ? *x : 0;
+}
+
+/* Decode the shape section of activation `a` into S. 1: read; -1: bad. */
+static int act_shapes_read(const zbc_image_t *img, const zbc_act *a, act_shapes_t *S) {
+    act_take_t t = { img->actlist, a->shape0, img->acttab->n_u32, 0 };
+    for (uint32_t g = 0, n = act_take1(&t); g < n && !t.bad; g++) {   /* stream groups */
+        act_take(&t, 2);
+        for (uint32_t m = act_take1(&t); m-- && !t.bad;) {
+            act_take1(&t);
+            act_take(&t, act_take1(&t));
+        }
+    }
+    uint32_t ns = act_take1(&t);
+    if (t.bad || ns > t.end) return -1;
+    S->shape = (act_shape_t *)calloc(ns + 1, sizeof(act_shape_t));
+    if (!S->shape) return -1;
+    for (uint32_t i = 0; i < ns && !t.bad; i++) {
+        act_shape_t *s = &S->shape[S->n_shape++];
+        s->inst = act_take1(&t); s->action = act_take1(&t); s->ns = act_take1(&t);
+        s->slots = act_take(&t, s->ns);
+        s->np = act_take1(&t);
+        if (t.bad || s->np > t.end) return -1;
+        s->ports = (act_sport_t *)calloc(s->np + 1, sizeof(act_sport_t));
+        if (!s->ports) return -1;
+        for (uint32_t j = 0; j < s->np && !t.bad; j++) {
+            act_sport_t *o = &s->ports[j];
+            o->field = act_take1(&t); o->kind = act_take1(&t);
+            o->output = act_take1(&t); o->np = act_take1(&t);
+            o->slots = act_take(&t, o->np); o->index = act_take(&t, o->np);
+            o->nn = act_take1(&t);
+            o->names = act_take(&t, o->nn); o->rand = act_take(&t, o->nn);
+            o->nc = act_take1(&t);
+            o->cands = act_take(&t, 4 * (uint64_t)o->nc > t.end ? t.end + 1 : 4 * o->nc);
+        }
+    }
+    uint32_t nn = act_take1(&t);
+    if (t.bad || nn > t.end) return -1;
+    S->node = (act_snode_t *)calloc(nn + 1, sizeof(act_snode_t));
+    if (!S->node) return -1;
+    for (uint32_t i = 0; i < nn && !t.bad; i++) {
+        act_snode_t *x = &S->node[S->n_node++];
+        const uint32_t *h = act_take(&t, 7);
+        if (!h) break;
+        x->p = h[0]; x->k = h[1]; x->action = h[2]; x->nv = h[5]; x->nr = h[6];
+        x->size = h[4];
+        if (h[3] != ACT_NONE) {
+            if (h[3] > img->acttab->blob_size || h[4] > img->acttab->blob_size - h[3]) return -1;
+            x->tmpl = zbc_act_blob(img, h[3]);
+        }
+        x->reads = act_take(&t, x->nr);
+        x->ncomp = act_take1(&t);
+        x->comp = act_take(&t, 4 * (uint64_t)x->ncomp > t.end ? t.end + 1 : 4 * x->ncomp);
+    }
+    S->n_cvs = act_take1(&t);
+    S->cvs = t.l + t.at;
+    for (uint32_t i = 0; i < S->n_cvs && !t.bad; i++) {
+        act_take1(&t);
+        for (uint32_t c = act_take1(&t); c-- && !t.bad;) act_take(&t, act_take1(&t));
+    }
+    return t.bad ? -1 : 1;
+}
+
+static void act_shapes_dump(const zbc_image_t *img, const act_shapes_t *S) {
+#define SN(x) (zbc_image_act_str(img, (x)) ? zbc_image_act_str(img, (x)) : "?")
+    for (uint32_t i = 0; i < S->n_shape; i++) {
+        const act_shape_t *s = &S->shape[i];
+        fprintf(stderr, "shape (%u, %s) slots", s->inst, SN(s->action));
+        for (uint32_t j = 0; j < s->ns; j++) fprintf(stderr, " %u", s->slots[j]);
+        fprintf(stderr, "\n");
+        for (uint32_t j = 0; j < s->np; j++) {
+            const act_sport_t *o = &s->ports[j];
+            fprintf(stderr, "  port %s %s out=%u slots", SN(o->field), SN(o->kind), o->output);
+            for (uint32_t k = 0; k < o->np; k++) fprintf(stderr, " %u/%u", o->slots[k], o->index[k]);
+            fprintf(stderr, " names");
+            for (uint32_t k = 0; k < o->nn; k++) fprintf(stderr, " %s%s", SN(o->names[k]), o->rand[k] ? "*" : "");
+            fprintf(stderr, " cands");
+            for (uint32_t k = 0; k < o->nc; k++)
+                fprintf(stderr, " (%u,%s,%s,%u)", o->cands[4 * k], SN(o->cands[4 * k + 1]),
+                        SN(o->cands[4 * k + 2]), o->cands[4 * k + 3]);
+            fprintf(stderr, "\n");
+        }
+    }
+    for (uint32_t i = 0; i < S->n_node; i++) {
+        const act_snode_t *x = &S->node[i];
+        fprintf(stderr, "node %u k=%u %s tmpl=%s size=%u nv=%u reads", x->p, x->k, SN(x->action),
+                x->tmpl ? "y" : "N", x->size, x->nv);
+        for (uint32_t j = 0; j < x->nr; j++) fprintf(stderr, " %u", x->reads[j]);
+        fprintf(stderr, " comp");
+        for (uint32_t j = 0; j < x->ncomp; j++)
+            fprintf(stderr, " (%u,%u,%u,%u)", x->comp[4 * j], x->comp[4 * j + 1],
+                    x->comp[4 * j + 2], x->comp[4 * j + 3]);
+        fprintf(stderr, "\n");
+    }
+    fprintf(stderr, "cvs %u\n", S->n_cvs);
+#undef SN
+}
+
+/* The activation's shape tables (pyvm tree.shapes ...), NULL when it has
+ * none or they cannot be read. ZBC_SHAPE_DUMP=1 prints them to stderr. */
+static const act_shapes_t *act_shapes(interp_locals_t *L) {
+    act_shapes_t *S = &L->ar->shp;
+    if (S->state == 0) {
+        S->state = L->act->shape0 ? act_shapes_read(L->img, L->act, S) : -1;
+        if (S->state > 0 && getenv("ZBC_SHAPE_DUMP")) act_shapes_dump(L->img, S);
+    }
+    return S->state > 0 ? S : NULL;
+}
+
+/* The shape of (instance, action string id) (pyvm tree.shapes.table). */
+static const act_shape_t *act_shape_find(const zbc_image_t *img, const act_shapes_t *S,
+                                         uint32_t inst, uint32_t action) {
+    for (uint32_t i = 0; i < S->n_shape; i++)
+        if (S->shape[i].inst == inst && (S->shape[i].action == action
+                || !strcmp(zbc_image_act_str(img, S->shape[i].action), zbc_image_act_str(img, action))))
+            return &S->shape[i];
+    return NULL;
+}
+
+/* Shape node p's row (pyvm shape_nodes[p], shape_templates[p]), or NULL. */
+static const act_snode_t *act_snode_find(const act_shapes_t *S, uint32_t p) {
+    for (uint32_t i = 0; i < S->n_node; i++)
+        if (S->node[i].p == p) return &S->node[i];
+    return NULL;
+}
+
 #define ACT_PROBE_TRIES 8
 
 /* pyvm arranges producer and consumer in one solve; here, for a few seeds
@@ -2020,6 +2202,526 @@ out:
     return rc;
 }
 
+/* Whether hidden node `p`'s claims can be granted now (pyvm
+ * shape_infer `_grantable`): its cone solved alone, all its constraints
+ * in force, with what `_pin` fixes at its own solve pinned. */
+static int act_grantable(interp_locals_t *L, uint32_t p, uint64_t seed) {
+    const zbc_image_t *img = L->img;
+    const zbc_act *a = L->act;
+    uint32_t cp = act_cone_of(img, a, p);
+    if (cp == ACT_NONE || !zbc_act_node(img, a, p)->n_claims) return 1;
+    const zbc_actcone *c = zbc_act_cone(img, a, cp);
+    uint8_t *en = (uint8_t *)malloc(c->n_cons + 1);
+    uint32_t *pv = (uint32_t *)calloc(c->n_vars + 1, sizeof(uint32_t));
+    int64_t *pl = (int64_t *)calloc(c->n_vars + 1, sizeof(int64_t));
+    int64_t *sol = (int64_t *)calloc(c->n_vars + 1, sizeof(int64_t));
+    int ok = 1;
+    if (en && pv && pl && sol) {
+        memset(en, 1, c->n_cons + 1);
+        uint32_t np = 0;
+        for (uint32_t i = 0; i < c->n_vars; i++) {
+            const zbc_actvar *v = zbc_act_var(img, c->var0 + i);
+            uint64_t x;
+            if (act_pin(L, v, p, 1, &x)) { pv[np] = i; pl[np++] = act_domain_value(x, v); }
+        }
+        ok = act_cone_try(L, cp, en, pv, pl, np, seed, sol) == ZBC_SOLVER_OK;
+    }
+    free(en); free(pv); free(pl); free(sol);
+    return ok;
+}
+
+/* 3.1d-1d-3: dv-solve's arrangement (dvs_arrange.h), weak as the solver's
+ * (zbc_solver.c): NULL dvs_arrange_new keeps act_shape_probe. */
+typedef struct { uint32_t tid, port; } act_arr_port_t;
+typedef struct {
+    uint64_t seed;
+    uint32_t max_conflicts, max_restarts;
+    uint8_t use_phase_save, use_lcg, fair_pick, _pad;
+    uint32_t max_shave_iters, time_limit_ms;
+} act_dvs_opts_t;
+#define ACT_DVS __attribute__((weak))
+ACT_DVS extern void *dvs_arrange_new(void *ctx, uint32_t limit, int growth,
+                                     uint32_t short_restarts, int32_t max_levels);
+ACT_DVS extern void dvs_arrange_free(void *a);
+ACT_DVS extern int dvs_arrange_template(void *a, const void *p, uint32_t n_out,
+    const uint32_t *out_len, const uint32_t *out_vars, uint32_t n_in, const uint32_t *in_len,
+    const uint32_t *in_vars, uint32_t n_fixed, const uint32_t *fixed_vars,
+    const int64_t *fixed_vals, uint32_t n_ranges, const uint32_t *range_vars,
+    const int64_t *range_lo, const int64_t *range_hi);
+ACT_DVS extern int dvs_arrange_candidates(void *a, uint32_t tid, uint32_t port, uint32_t n,
+                                          const act_arr_port_t *serving);
+ACT_DVS extern int dvs_arrange_fix(void *a, uint32_t var, int64_t value);
+ACT_DVS extern int dvs_arrange_demand(void *a, uint32_t n_leaves, const uint32_t *leaves,
+    uint32_t n_ext, const act_arr_port_t *extends, int exactly_one, uint32_t n_offers,
+    const void *offers, const uint32_t *presence, uint32_t n_ranges,
+    const uint32_t *range_vars, const int64_t *range_lo, const int64_t *range_hi);
+ACT_DVS extern int dvs_arrange_solve(void *a, const act_dvs_opts_t *opts);
+ACT_DVS extern int64_t dvs_arrange_get_value(const void *a, uint32_t var);
+ACT_DVS extern int dvs_arrange_supplier_of(const void *a, uint32_t d, uint32_t *inst);
+ACT_DVS extern int dvs_arrange_instance(const void *a, uint32_t i, uint32_t *tid, uint32_t *base);
+ACT_DVS extern int32_t dvs_arrange_instance_input(const void *a, uint32_t i, uint32_t port);
+
+#define ACT_ARR_LIMIT 1024u        /* pyvm shape_infer.LIMIT */
+#define ACT_ARR_MAXK 64u           /* keys (shapes) per arrangement */
+#define ACT_ARR_MAXO 256u          /* output ports per key */
+
+/* pyvm ShapeInfer's plan: producers first, each (node, {slot: value}) */
+typedef struct { uint32_t n, cap; uint32_t *p, *at, *cnt, nv, capv; uint32_t *slot; uint64_t *val; } act_plan_t;
+
+static void act_plan_free(act_plan_t *pl) {
+    free(pl->p); free(pl->at); free(pl->cnt); free(pl->slot); free(pl->val);
+    memset(pl, 0, sizeof(*pl));
+}
+
+static int act_plan_put(act_plan_t *pl, uint32_t p, uint32_t n, const uint32_t *slot,
+                        const uint64_t *val) {
+    if (pl->n == pl->cap) {
+        uint32_t c = pl->cap ? 2 * pl->cap : 8;
+        uint32_t *a = realloc(pl->p, c * sizeof(uint32_t)); if (!a) return 0; pl->p = a;
+        a = realloc(pl->at, c * sizeof(uint32_t)); if (!a) return 0; pl->at = a;
+        a = realloc(pl->cnt, c * sizeof(uint32_t)); if (!a) return 0; pl->cnt = a;
+        pl->cap = c;
+    }
+    if (pl->nv + n > pl->capv) {
+        uint32_t c = 2 * (pl->nv + n) + 8;
+        uint32_t *s = realloc(pl->slot, c * sizeof(uint32_t)); if (!s) return 0; pl->slot = s;
+        uint64_t *v = realloc(pl->val, c * sizeof(uint64_t)); if (!v) return 0; pl->val = v;
+        pl->capv = c;
+    }
+    pl->p[pl->n] = p; pl->at[pl->n] = pl->nv; pl->cnt[pl->n++] = n;
+    memcpy(pl->slot + pl->nv, slot, n * sizeof(uint32_t));
+    memcpy(pl->val + pl->nv, val, n * sizeof(uint64_t));
+    pl->nv += n;
+    return 1;
+}
+
+/* pyvm var_range: (lo, hi) of a variable, 0 past 63 bits */
+static int act_var_range(uint32_t w, int sg, int64_t *lo, int64_t *hi) {
+    if (!w || w > (sg ? 64u : 63u)) return 0;
+    if (sg) { *lo = w == 64 ? INT64_MIN : -(int64_t)(1ull << (w - 1)); *hi = w == 64 ? INT64_MAX : (int64_t)((1ull << (w - 1)) - 1); }
+    else { *lo = 0; *hi = (int64_t)((1ull << w) - 1); }
+    return 1;
+}
+
+static int act_sid_eq(const zbc_image_t *img, uint32_t x, uint32_t y) {
+    const char *a = zbc_image_act_str(img, x), *b = zbc_image_act_str(img, y);
+    return x == y || (a && b && !strcmp(a, b));
+}
+
+static const act_sport_t *act_sport_of(const zbc_image_t *img, const act_shape_t *s, uint32_t field) {
+    for (uint32_t j = 0; s && j < s->np; j++)
+        if (act_sid_eq(img, s->ports[j].field, field)) return &s->ports[j];
+    return NULL;
+}
+
+static int act_name_at(const zbc_image_t *img, const act_sport_t *o, uint32_t name) {
+    for (uint32_t j = 0; j < o->nn; j++)
+        if (act_sid_eq(img, o->names[j], name)) return (int)j;
+    return -1;
+}
+
+/* One arrangement's working state (pyvm _arrange_in's locals) */
+typedef struct {
+    const zbc_image_t *img;
+    void *a;
+    uint32_t nk;
+    uint32_t kp[ACT_ARR_MAXK], nb[ACT_ARR_MAXK];   /* key -> node p, its base */
+    const act_shape_t *ksh[ACT_ARR_MAXK];
+    const act_snode_t *ksn[ACT_ARR_MAXK];
+    int32_t tid[ACT_ARR_MAXK];
+    /* outs[chain][key]: output ports, their vars at oat[k][j] .. + olen */
+    uint32_t no[ACT_ARR_MAXK], olen[ACT_ARR_MAXK][ACT_ARR_MAXO], oat[ACT_ARR_MAXK][ACT_ARR_MAXO];
+    uint32_t *ov, nov, capov;
+    /* ins[key]: input port j = shape port ip[k][j] (its rand leaves) */
+    uint32_t ni[ACT_ARR_MAXK], ip[ACT_ARR_MAXK][ACT_ARR_MAXO];
+    /* in_serving[(key, port)]: (key, out port) list at sv[sat..sat+sn) */
+    uint32_t sat[ACT_ARR_MAXK][ACT_ARR_MAXO], sn[ACT_ARR_MAXK][ACT_ARR_MAXO];
+    act_arr_port_t *sv;                           /* key, out port (tid later) */
+    uint32_t nsv, capsv;
+    zbc_mt_t g;
+    int bad;
+} act_arr_t;
+
+static int act_arr_key(act_arr_t *A, uint32_t inst, uint32_t action) {
+    for (uint32_t k = 0; k < A->nk; k++)
+        if (A->ksn[k]->k == inst && act_sid_eq(A->img, A->ksn[k]->action, action)) return (int)k;
+    return -1;
+}
+
+/* the rand leaves of port o, as indices into o->names */
+static uint32_t act_rand_names(const act_sport_t *o, uint32_t *at) {
+    uint32_t n = 0;
+    for (uint32_t j = 0; j < o->nn; j++) if (o->rand[j]) at[n++] = j;
+    return n;
+}
+
+/* pyvm serving(): the chain output ports that may serve port o's leaves
+ * `names` (name sids), shuffled; appended to A->sv, returns their count. */
+static uint32_t act_arr_serving(act_arr_t *A, const act_sport_t *o, const uint32_t *names,
+                                uint32_t nn) {
+    uint32_t at = A->nsv;
+    for (uint32_t c = 0; c < o->nc && !A->bad; c++) {
+        const uint32_t *cd = o->cands + 4 * c;
+        int k = act_arr_key(A, cd[0], cd[1]);
+        if (k < 0) continue;
+        const act_sport_t *op = act_sport_of(A->img, A->ksh[k], cd[2]);
+        if (!op) continue;
+        uint32_t ok = 1;
+        for (uint32_t j = 0; j < nn && ok; j++) ok = act_name_at(A->img, op, names[j]) >= 0;
+        if (!ok) continue;
+        if (A->no[k] == ACT_ARR_MAXO || A->nov + nn > A->capov || A->nsv == A->capsv) {
+            uint32_t c2 = 2 * (A->nov + nn) + 64;
+            uint32_t *v = realloc(A->ov, c2 * sizeof(uint32_t));
+            act_arr_port_t *s = realloc(A->sv, (2 * A->nsv + 64) * sizeof(*s));
+            if (v) A->ov = v;
+            if (s) A->sv = s;
+            if (!v || !s || A->no[k] == ACT_ARR_MAXO) { A->bad = 1; break; }
+            A->capov = c2; A->capsv = 2 * A->nsv + 64;
+        }
+        uint32_t j = A->no[k]++;
+        A->oat[k][j] = A->nov;
+        A->olen[k][j] = nn;
+        for (uint32_t x = 0; x < nn; x++) A->ov[A->nov++] = op->index[act_name_at(A->img, op, names[x])];
+        A->sv[A->nsv].tid = (uint32_t)k;
+        A->sv[A->nsv++].port = j;
+    }
+    uint32_t n = A->nsv - at;
+    for (uint32_t j = n; j-- > 1;) {   /* rng.shuffle(got) */
+        uint32_t r = (uint32_t)zbc_mt_randrange(&A->g, 0, (uint64_t)j + 1);
+        act_arr_port_t t = A->sv[at + j];
+        A->sv[at + j] = A->sv[at + r];
+        A->sv[at + r] = t;
+    }
+    return n;
+}
+
+/* pyvm emit(): instance x first after those serving its inputs; out pins
+ * `op` (template vars) are pinned besides the leaves its own solve reads. */
+static int act_arr_emit(act_arr_t *A, act_plan_t *pl, uint32_t x, const uint32_t *op,
+                        uint32_t nop, uint32_t depth) {
+    uint32_t t, base;
+    if (depth > ACT_ARR_LIMIT || dvs_arrange_instance(A->a, x, &t, &base) < 0) return 0;
+    int k = -1;
+    for (uint32_t j = 0; j < A->nk; j++) if (A->tid[j] == (int32_t)t) k = (int)j;
+    if (k < 0) return 0;
+    const act_shape_t *sh = A->ksh[k];
+    const act_snode_t *sn = A->ksn[k];
+    uint32_t nv = sn->nv > sh->ns ? sn->nv : sh->ns;
+    uint8_t *mine = (uint8_t *)calloc(nv + 1, 1);
+    uint32_t *want = (uint32_t *)calloc(nv + 1, sizeof(uint32_t));
+    uint32_t *slot = (uint32_t *)calloc(nv + 1, sizeof(uint32_t));
+    uint64_t *val = (uint64_t *)calloc(nv + 1, sizeof(uint64_t));
+    int ok = mine && want && slot && val;
+    for (uint32_t j = 0; ok && j < nop; j++) if (op[j] < nv) mine[op[j]] = 1;
+    for (uint32_t j = 0; ok && j < A->ni[k]; j++) {
+        const act_sport_t *o = &sh->ports[A->ip[k][j]];
+        uint32_t ra[256], nr = o->nn < 256 ? act_rand_names(o, ra) : 0, nw = 0;
+        for (uint32_t i = 0; i < nr; i++) {
+            uint32_t v = o->index[ra[i]], rd = 0;
+            for (uint32_t r = 0; r < sn->nr && !rd; r++) rd = v < sh->ns && sn->reads[r] == sh->slots[v];
+            if (rd) { want[nw++] = i; if (v < nv) mine[v] = 1; }
+        }
+        int32_t di = dvs_arrange_instance_input(A->a, x, j);
+        uint32_t si;
+        if (di < 0 || dvs_arrange_supplier_of(A->a, (uint32_t)di, &si) != 1) continue;
+        uint32_t st, sb;
+        if (dvs_arrange_instance(A->a, si, &st, &sb) < 0) continue;
+        const act_arr_port_t *s = A->sv + A->sat[k][j];
+        for (uint32_t m = 0; m < A->sn[k][j]; m++) {
+            uint32_t k2 = s[m].tid;
+            if (A->tid[k2] != (int32_t)st) continue;
+            uint32_t *pv = (uint32_t *)calloc(nw + 1, sizeof(uint32_t));
+            if (!pv) { ok = 0; break; }
+            for (uint32_t w = 0; w < nw; w++) pv[w] = A->ov[A->oat[k2][s[m].port] + want[w]];
+            ok = act_arr_emit(A, pl, si, pv, nw, depth + 1);
+            free(pv);
+            break;
+        }
+    }
+    uint32_t n = 0;
+    if (ok) {
+        uint32_t nb = A->nb[k];
+        for (uint32_t i = 0; i < nv; i++)
+            if (mine[i] && i < sh->ns) {
+                slot[n] = nb + sh->slots[i];
+                val[n++] = (uint64_t)dvs_arrange_get_value(A->a, base + i);
+            }
+        ok = act_plan_put(pl, A->kp[k], n, slot, val);
+    }
+    free(mine); free(want); free(slot); free(val);
+    return ok;
+}
+
+/* pyvm ShapeInfer._arrange_in, chain role (streams are refused at load):
+ * the arrangement of consumer L->node's pick `pk` (cone `ci`, constraints
+ * `en`, pins [0..npin)) for instance `k`, of hidden nodes nids[0..nn),
+ * grown by `growth` (0 levels, 1 path). The plan into *pl, producers
+ * first; returns the solve code, or -1 when no arrangement is made. Not
+ * yet: pyvm's _runnable filter, _offers (completed objects), a choice of
+ * instance (_choice). */
+static int act_arrange_in(interp_locals_t *L, const zbc_actpick *pk, uint32_t ci,
+                          const uint8_t *en, const uint32_t *pin_var, const int64_t *pin_val,
+                          uint32_t npin, uint64_t seed, uint32_t k, const uint32_t *nids,
+                          uint32_t nn, int growth, act_plan_t *pl) {
+    const zbc_image_t *img = L->img;
+    const zbc_act *act = L->act;
+    const act_shapes_t *S = act_shapes(L);
+    if (!S || !dvs_arrange_new) return -1;
+    const zbc_actnode *nd = zbc_act_node(img, act, L->node);
+    const act_shape_t *me = act_shape_find(img, S, k, nd->type);
+    const uint32_t *pp = zbc_act_list(img, pk->pool0);
+    uint32_t pool = ACT_NONE;
+    for (uint32_t j = 0; j < pk->n_pools && pool == ACT_NONE; j++) if (pp[2 * j] == k) pool = pp[2 * j + 1];
+    const act_sport_t *root = pool != ACT_NONE ? act_sport_of(img, me, pk->ref) : NULL;
+    if (!root || root->nn > 256) return -1;
+    const zbc_actcone *cone = zbc_act_cone(img, act, ci);
+    act_arr_t *A = (act_arr_t *)calloc(1, sizeof(act_arr_t));
+    if (!A) return -1;
+    A->img = img;
+    for (uint32_t i = 0; i < nn && A->nk < ACT_ARR_MAXK; i++) {   /* by_key */
+        const act_snode_t *sn = act_snode_find(S, nids[i]);
+        if (!sn) continue;
+        const act_shape_t *sh = act_shape_find(img, S, sn->k, sn->action);
+        if (!sh) continue;
+        int x = act_arr_key(A, sn->k, sn->action);
+        uint32_t j = x < 0 ? A->nk++ : (uint32_t)x;
+        A->kp[j] = nids[i]; A->ksn[j] = sn; A->ksh[j] = sh; A->tid[j] = -1;
+        A->nb[j] = zbc_act_node(img, act, nids[i])->base;
+    }
+    int rc = -1;
+    const void **adds = (const void **)calloc(cone->n_cons + 2, sizeof(void *));
+    uint32_t nadd = 0, *rv = NULL;
+    zbc_solver_ctx_t *cx = NULL;
+    if (!adds) goto out;
+    for (uint32_t i = 0; i < cone->n_cons; i++)
+        if (en[i]) adds[nadd++] = zbc_act_blob(img, zbc_act_con(img, cone->con0 + i)->blob_off);
+    if (L->ar->apart && ci == act_cone_of(img, act, L->node)) adds[nadd++] = L->ar->apart;
+    int crc;
+    cx = zbc_solver_ctx_open(zbc_act_blob(img, cone->base_off), adds, nadd, &crc);
+    if (!cx) goto out;
+    A->a = dvs_arrange_new(zbc_solver_ctx(cx), ACT_ARR_LIMIT, growth, 1, -1);
+    if (!A->a) goto out;
+    for (uint32_t i = 0; i < npin; i++)
+        if (dvs_arrange_fix(A->a, pin_var[i], pin_val[i]) != 1) goto out;
+    uint32_t base = nd->base;
+#define VAR_OF(S_, O_) do { (O_) = ACT_NONE; \
+        for (uint32_t _i = 0; _i < cone->n_vars; _i++) { \
+            const zbc_actvar *_v = zbc_act_var(img, cone->var0 + _i); \
+            if (_v->node == L->node && _v->slot == (S_)) { (O_) = _i; break; } } } while (0)
+    uint32_t sel;
+    VAR_OF(pk->sel_slot, sel);
+    if (sel != ACT_NONE && dvs_arrange_fix(A->a, sel,
+            act_domain_value(pool, zbc_act_var(img, cone->var0 + sel))) != 1) goto out;
+    zbc_mt_seed(&A->g, seed);
+    /* root_names: its rand leaves that are vars of the cone */
+    uint32_t rn[256], rnames[256], nr = 0, ra[256];
+    rv = (uint32_t *)calloc(root->nn + 1, sizeof(uint32_t));
+    if (!rv) goto out;
+    for (uint32_t j = 0, n = act_rand_names(root, ra); j < n; j++) {
+        uint32_t v;
+        VAR_OF(base + root->slots[ra[j]], v);
+        if (v != ACT_NONE) { rn[nr] = ra[j]; rnames[nr] = root->names[ra[j]]; rv[nr++] = v; }
+    }
+    uint32_t r0 = A->nsv, rns = act_arr_serving(A, root, rnames, nr);
+    for (uint32_t k1 = 0; k1 < A->nk && !A->bad; k1++) {   /* ins, in_serving */
+        const act_shape_t *sh = A->ksh[k1];
+        for (uint32_t j = 0; j < sh->np; j++) {
+            const act_sport_t *o = &sh->ports[j];
+            const char *kind = zbc_image_act_str(img, o->kind);
+            int stream = kind && !strcmp(kind, "stream");
+            if (stream) goto out;                    /* refused at load */
+            if (!kind || strcmp(kind, "buffer") || o->output) continue;
+            if (A->ni[k1] == ACT_ARR_MAXO || o->nn > 256) goto out;
+            uint32_t m = A->ni[k1]++, nm[256], n = act_rand_names(o, ra);
+            A->ip[k1][m] = j;
+            for (uint32_t x = 0; x < n; x++) nm[x] = o->names[ra[x]];
+            A->sat[k1][m] = A->nsv;
+            A->sn[k1][m] = act_arr_serving(A, o, nm, n);
+        }
+    }
+    if (A->bad) goto out;
+    for (uint32_t k1 = 0; k1 < A->nk; k1++) {   /* templates (chain role) */
+        const act_shape_t *sh = A->ksh[k1];
+        const act_snode_t *sn = A->ksn[k1];
+        if (!sn->tmpl || !A->no[k1]) continue;
+        uint32_t nv = sn->nv, ol[ACT_ARR_MAXO], il[ACT_ARR_MAXO], nf = sn->ncomp, nrg = 0;
+        uint32_t *ovs = calloc(A->nov + 1, sizeof(uint32_t)), *ivs = calloc(nv * 4 + sh->ns + 1, sizeof(uint32_t));
+        uint32_t *fv = calloc(nf + 1, sizeof(uint32_t)), *rgv = calloc(nv + sh->ns + 1, sizeof(uint32_t));
+        int64_t *fx = calloc(nf + 1, sizeof(int64_t)), *lo = calloc(nv + sh->ns + 1, sizeof(int64_t)),
+                *hi = calloc(nv + sh->ns + 1, sizeof(int64_t));
+        uint32_t no = 0, ni = 0;
+        int ok = ovs && ivs && fv && rgv && fx && lo && hi;
+        for (uint32_t j = 0; ok && j < A->no[k1]; j++) {
+            ol[j] = A->olen[k1][j];
+            for (uint32_t x = 0; x < ol[j]; x++) ovs[no++] = A->ov[A->oat[k1][j] + x];
+        }
+        for (uint32_t j = 0; ok && j < A->ni[k1]; j++) {
+            const act_sport_t *o = &sh->ports[A->ip[k1][j]];
+            uint32_t n = act_rand_names(o, ra);
+            il[j] = n;
+            for (uint32_t x = 0; x < n; x++) ivs[ni++] = o->index[ra[x]];
+        }
+        for (uint32_t j = 0; ok && j < nf; j++) {   /* _fixed */
+            const uint32_t *c = sn->comp + 4 * j;
+            zbc_actvar v = {0};
+            v.width = c[2]; v.flags = c[3] ? 1u : 0u;
+            uint64_t cv = (img->cobj && c[1] < img->comp->n_slots) ? img->cobj[c[1]] : 0;
+            fv[j] = c[0];
+            fx[j] = act_domain_value(cv, &v);
+        }
+        uint32_t cq = act_cone_of(img, act, A->kp[k1]);
+        const zbc_actcone *qc = cq != ACT_NONE ? zbc_act_cone(img, act, cq) : NULL;
+        for (uint32_t j = 0; ok && j < sh->np; j++) {   /* _ranges, by template var */
+            const act_sport_t *o = &sh->ports[j];
+            for (uint32_t x = 0; x < o->np; x++) {
+                uint32_t i = o->index[x], w = 32, sg = 0, dup = 0;
+                for (uint32_t y = 0; y < nrg && !dup; y++) dup = rgv[y] == i;
+                if (dup || i >= sh->ns) continue;
+                for (uint32_t c = 0; c < nf; c++)
+                    if (sn->comp[4 * c] == i) { w = sn->comp[4 * c + 2]; sg = sn->comp[4 * c + 3]; }
+                for (uint32_t y = 0; qc && y < qc->n_vars; y++) {
+                    const zbc_actvar *v = zbc_act_var(img, qc->var0 + y);
+                    if (v->node == A->kp[k1] && v->slot == A->nb[k1] + sh->slots[i]) {
+                        w = v->width; sg = v->flags & 1u; break;
+                    }
+                }
+                if (act_var_range(w, (int)sg, &lo[nrg], &hi[nrg])) rgv[nrg++] = i;
+            }
+        }
+        if (ok) A->tid[k1] = dvs_arrange_template(A->a, sn->tmpl, A->no[k1], ol, ovs, A->ni[k1],
+                                                  il, ivs, nf, fv, fx, nrg, rgv, lo, hi);
+        free(ovs); free(ivs); free(fv); free(rgv); free(fx); free(lo); free(hi);
+        if (!ok || A->tid[k1] < 0) goto out;
+    }
+    for (uint32_t k1 = 0; k1 < A->nk; k1++) {   /* candidates */
+        if (A->tid[k1] < 0) continue;
+        for (uint32_t j = 0; j < A->ni[k1]; j++) {
+            act_arr_port_t c[512];
+            uint32_t n = 0;
+            for (uint32_t m = 0; m < A->sn[k1][j] && n < 512; m++) {
+                act_arr_port_t s = A->sv[A->sat[k1][j] + m];
+                if (A->tid[s.tid] >= 0) { c[n].tid = (uint32_t)A->tid[s.tid]; c[n++].port = s.port; }
+            }
+            if (dvs_arrange_candidates(A->a, (uint32_t)A->tid[k1], j, n, c) < 0) goto out;
+        }
+    }
+    act_arr_port_t ext[512];
+    uint32_t ne = 0, nrr = 0, rrv[256];
+    int64_t rlo[256], rhi[256];
+    for (uint32_t m = 0; m < rns && ne < 512; m++) {
+        act_arr_port_t s = A->sv[r0 + m];
+        if (A->tid[s.tid] >= 0) { ext[ne].tid = (uint32_t)A->tid[s.tid]; ext[ne++].port = s.port; }
+    }
+    for (uint32_t j = 0; j < nr; j++) {
+        const zbc_actvar *v = zbc_act_var(img, cone->var0 + rv[j]);
+        if (act_var_range(v->width, (int)(v->flags & 1u), &rlo[nrr], &rhi[nrr])) rrv[nrr++] = rv[j];
+    }
+    int d = dvs_arrange_demand(A->a, nr, rv, ne, ext, 1, 0, NULL, NULL, nrr, rrv, rlo, rhi);
+    if (d < 0) goto out;
+    act_dvs_opts_t o = {0};
+    o.seed = seed;
+    o.max_restarts = 10000u;   /* SolveCache DEFAULT_MAX_RESTARTS */
+    o.use_lcg = 1;
+    o.fair_pick = 1;
+    rc = dvs_arrange_solve(A->a, &o);
+    if (rc != ZBC_SOLVER_OK) goto out;
+    /* reads: the cone vars the enabled constraints read (S->cvs) */
+    uint8_t *rd = (uint8_t *)calloc(cone->n_vars + 1, 1);
+    const uint32_t *c = S->cvs;
+    for (uint32_t g = 0; rd && g < S->n_cvs; g++) {
+        uint32_t cid = *c++, ncs = *c++;
+        for (uint32_t i = 0; i < ncs; i++) {
+            uint32_t n = *c++;
+            for (uint32_t x = 0; x < n; x++, c++)
+                if (cid == cone->id && i < cone->n_cons && en[i] && *c < cone->n_vars) rd[*c] = 1;
+        }
+    }
+    uint32_t si, pv[256], np = 0;
+    int ok = rd && dvs_arrange_supplier_of(A->a, (uint32_t)d, &si) == 1;
+    uint32_t st, sb;
+    ok = ok && dvs_arrange_instance(A->a, si, &st, &sb) >= 0;
+    for (uint32_t m = 0; ok && m < rns; m++) {
+        act_arr_port_t s = A->sv[r0 + m];
+        if (A->tid[s.tid] != (int32_t)st) continue;
+        for (uint32_t j = 0; j < nr; j++)
+            if (rd[rv[j]]) pv[np++] = A->ov[A->oat[s.tid][s.port] + j];
+        ok = act_arr_emit(A, pl, si, pv, np, 0);
+        break;
+    }
+    free(rd);
+    if (!ok) { act_plan_free(pl); rc = -1; }
+    (void)rn;
+#undef VAR_OF
+out:
+    if (A->a) dvs_arrange_free(A->a);
+    zbc_solver_ctx_close(cx);
+    free(adds); free(rv); free(A->ov); free(A->sv); free(A);
+    return rc;
+}
+
+static void act_plan_dump(const act_plan_t *pl, uint32_t node, int rc) {
+    fprintf(stderr, "plan node=%u rc=%d:", node, rc);
+    for (uint32_t i = 0; i < pl->n; i++) {
+        fprintf(stderr, " (%u {", pl->p[i]);
+        for (uint32_t j = 0; j < pl->cnt[i]; j++)
+            fprintf(stderr, "%s%u: %llu", j ? ", " : "", pl->slot[pl->at[i] + j],
+                    (unsigned long long)pl->val[pl->at[i] + j]);
+        fprintf(stderr, "})");
+    }
+    fprintf(stderr, "\n");
+}
+
+struct act_sq_s { uint32_t node, at; act_plan_t pl; };
+
+/* Consumer `node`'s queue: NULL when it was not arranged for in this
+ * traversal (unless `make`, which adds an empty one). */
+static struct act_sq_s *act_sq_of(zbc_actrun_t *r, uint32_t node, int make) {
+    for (uint32_t i = 0; i < r->n_sq; i++)
+        if (r->sq[i].node == node) return &r->sq[i];
+    if (!make) return NULL;
+    if (r->n_sq == r->cap_sq) {
+        uint32_t c = r->cap_sq ? 2 * r->cap_sq : 4;
+        void *p = realloc(r->sq, c * sizeof(*r->sq));
+        if (!p) return NULL;
+        r->sq = p; r->cap_sq = c;
+    }
+    struct act_sq_s *q = &r->sq[r->n_sq++];
+    memset(q, 0, sizeof(*q));
+    q->node = node;
+    return q;
+}
+
+/* pyvm ShapeInfer.done: `node` is solved; its next traversal may arrange again */
+static void act_sq_drop(zbc_actrun_t *r, uint32_t node) {
+    struct act_sq_s *q = act_sq_of(r, node, 0);
+    if (!q) return;
+    act_plan_free(&q->pl);
+    *q = r->sq[--r->n_sq];
+}
+
+static void act_sq_free(zbc_actrun_t *r) {
+    for (uint32_t i = 0; i < r->n_sq; i++) act_plan_free(&r->sq[i].pl);
+    free(r->sq);
+    r->sq = NULL; r->n_sq = r->cap_sq = 0;
+}
+
+static int act_sq_pending(zbc_actrun_t *r, uint32_t node) {
+    const struct act_sq_s *q = act_sq_of(r, node, 0);
+    return q && q->at < q->pl.n;
+}
+
+/* pyvm ShapeInfer.next/_start: the queue's next instance, its values
+ * pinned (pins_for) and its constraints on; ACT_NONE when none is left. */
+static uint32_t act_sq_pop(zbc_actrun_t *r, struct act_sq_s *q) {
+    if (q->at >= q->pl.n) return ACT_NONE;
+    uint32_t i = q->at++, p = q->pl.p[i];
+    for (uint32_t j = 0; j < q->pl.cnt[i]; j++)
+        if (!act_bpin_add(r, p, q->pl.slot[q->pl.at[i] + j], q->pl.val[q->pl.at[i] + j]))
+            return ACT_NONE;
+    r->infer_tried[p] = r->infer_on[p] = 1;
+    return p;
+}
+
 /* The pick listing node `q`'s inferred producers: its own, else (a hidden
  * node, whose producers pyvm draws from shape templates) that of the
  * consumer it was inferred for, up the chain; NULL when there is none. */
@@ -2073,6 +2775,45 @@ static uint32_t act_shape_next(interp_locals_t *L, const zbc_actpick *pk, uint64
     for (uint32_t g = 0; g < pk->n_infer; g++) {
         if (b[i] == L->comp) inst = L->comp;
         i += 2 + b[i + 1];
+    }
+    if (pk == cpk && act_shapes(L) && dvs_arrange_new) {
+        /* 3.1d-1d-3b: pyvm's arrangement, once per traversal, its plan
+         * run item by item; one that cannot be made here (-1) is probed */
+        struct act_sq_s *q = act_sq_of(r, L->node, 0);
+        if (q && r->sq_peek) return q->at < q->pl.n ? q->pl.p[q->at] : ACT_NONE;
+        if (q) return act_sq_pop(r, q);
+        uint32_t at = 0;   /* the frame's instance, else the first */
+        for (uint32_t g = 0, j = 0; g < pk->n_infer; g++, j += 2 + b[j + 1])
+            if (b[j] == inst) at = j;
+        /* a producer whose claims cannot be granted now is left out
+         * (pyvm `_runnable`; its state-input part not ported) */
+        uint32_t *run = (uint32_t *)calloc(b[at + 1] + 1, sizeof(uint32_t)), nr = 0;
+        if (!run) return ACT_NONE;
+        for (uint32_t x = 0; x < b[at + 1]; x++)
+            if (act_grantable(L, b[at + 2 + x], seed)) run[nr++] = b[at + 2 + x];
+        act_plan_t pl = {0};
+        int rc = -1;
+        for (int growth = 0; growth < 2; growth++) {
+            act_plan_free(&pl);
+            rc = act_arrange_in(L, cpk, ci, en, pin_var, pin_val, npin, seed, b[at],
+                                run, nr, growth, &pl);
+            if (rc != 4) break;   /* DVS_ARR_SOLVE_DEEPER: by path */
+        }
+        free(run);
+        if (getenv("ZBC_SHAPE_DUMP")) act_plan_dump(&pl, L->node, rc);
+        if (rc >= 0) {
+            if (rc != 0) act_plan_free(&pl);   /* none: pyvm says so, no probe */
+            if (r->sq_peek) {
+                uint32_t p = pl.n ? pl.p[0] : ACT_NONE;
+                act_plan_free(&pl);
+                return p;
+            }
+            q = act_sq_of(r, L->node, 1);
+            if (!q) { act_plan_free(&pl); return ACT_NONE; }
+            q->pl = pl;
+            return act_sq_pop(r, q);
+        }
+        act_plan_free(&pl);
     }
     uint32_t *left = (uint32_t *)calloc(2 * a->n_nodes + 2, sizeof(uint32_t));
     if (!left) return ACT_NONE;
@@ -2166,7 +2907,9 @@ static int act_select_unfed(interp_locals_t *L, uint32_t member, uint32_t ci,
     memcpy(b8, r->infer_on, nn); memcpy(b8 + nn, r->infer_tried, nn);
     uint32_t n_bpin = r->n_bpin, node = L->node;
     L->node = member;
+    r->sq_peek = 1;   /* pyvm _blocked restores the arrangements */
     uint32_t p = act_shape_next(L, spk, 0, pk, ci, en, pin_var, pin_val, npin);
+    r->sq_peek = 0;
     L->node = node;
     r->n_bpin = n_bpin;
     memcpy(r->infer_on, b8, nn); memcpy(r->infer_tried, b8 + nn, nn);
@@ -2198,6 +2941,12 @@ static int act_pick(interp_locals_t *L, uint32_t ci, const uint8_t *en,
         if (v->node == node && v->slot == pk->sel_slot) sel = i;
     }
     if (sel == ACT_NONE) return ZBC_ERR_SOLVE_FAIL;
+    if (act_sq_pending(r, node)) {
+        /* pyvm G4b: the rest of its arrangement runs first (not yet
+         * dropped inside an atomic block, 3.1d-2) */
+        uint32_t p = act_sq_pop(r, act_sq_of(r, node, 0));
+        if (p != ACT_NONE) { r->infer_run = p; return ACT_INFER_RUN; }
+    }
     /* the pick's pools, distinct and sorted */
     uint32_t np = 0, *pools = (uint32_t *)calloc(pk->n_pools + 1, sizeof(uint32_t));
     uint32_t *perm = (uint32_t *)calloc(r->n_bobj + 1, sizeof(uint32_t));
@@ -2943,6 +3692,7 @@ committed:
     for (uint32_t i = 0; i < r->n_bpin;)   /* its pins are spent */
         if (r->bpin[i].node == node) r->bpin[i] = r->bpin[--r->n_bpin];
         else i++;
+    act_sq_drop(r, node);
     if (node == 0) {
         /* The root's solve chose each state pool's initial object. */
         for (uint32_t p = 0; p < a->n_pools; p++) {

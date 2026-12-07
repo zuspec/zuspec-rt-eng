@@ -52,6 +52,18 @@ int zbc_solver_cone(const void *base, const void *const *adds, uint32_t n_adds,
                     const uint32_t *pin_var, const int64_t *pin_val, uint32_t n_pins,
                     uint64_t seed, int64_t *vals, uint32_t n_vals);
 
+/*
+ * A dv-solve context holding cone `base` and the blobs `adds[0..n_adds)`
+ * (pyvm compile(t.blob(cone, enabled))), for a caller that solves in it
+ * itself (an arrangement). NULL with *rc = ZBC_SOLVER_UNSAT on a compile
+ * conflict, ZBC_SOLVER_FAIL otherwise. zbc_solver_ctx(h) is the dvs_ctx_t.
+ */
+typedef struct zbc_solver_ctx_s zbc_solver_ctx_t;
+zbc_solver_ctx_t *zbc_solver_ctx_open(const void *base, const void *const *adds,
+                                      uint32_t n_adds, int *rc);
+void *zbc_solver_ctx(zbc_solver_ctx_t *h);
+void zbc_solver_ctx_close(zbc_solver_ctx_t *h);
+
 #ifdef __cplusplus
 }
 #endif
