@@ -724,10 +724,17 @@ typedef struct zbc_actrun_s {
     uint64_t *wit_val;          /* per var - var_lo */
     /* pyvm outputs (d4): each buffer object a completed node output, with
      * its pool, consumer count, its place among its pool's objects of that
-     * count (pyvm's per-count lists), and its values (bval[val0..+nval]). */
-    struct act_bobj_s { uint32_t pid, cons, pos, val0, nval; } *bobj;
-    uint32_t  n_bobj, cap_bobj, n_bval, cap_bval;
+     * count (pyvm's per-count lists), and its values (bval[val0..+nval]).
+     * Bug 29: one carrying address claims (nal > 0: the ledger ids
+     * bal[al0..+nal], pyvm obj_allocs) counts its consumers running and
+     * completed (pyvm obj_users); nobj: (node, object id) per pick of one
+     * (pyvm node_objs). */
+    struct act_bobj_s { uint32_t pid, cons, pos, val0, nval, id, al0, nal, run, done; } *bobj;
+    uint32_t  n_bobj, cap_bobj, n_bval, cap_bval, bobj_seq;
     uint64_t *bval;
+    uint32_t *bal, n_bal, cap_bal;
+    struct act_nobj_s { uint32_t node, id; } *nobj;
+    uint32_t  n_nobj, cap_nobj;
     /* pyvm claims (P4.10e1): the claims held now (held) and, per (pool,
      * node, site, instance, lock), the latest released one (pyvm's holds,
      * held_by and released in one list). */
@@ -737,9 +744,13 @@ typedef struct zbc_actrun_s {
      * live (held: pyvm addr_live, in claim order) or released (pyvm
      * addr_released, the latest per (space, node, site, addr, size), in
      * release order after the live ones). apart: the solve's added blob
-     * keeping its claims out of them (pyvm apart_blob), or NULL. */
-    struct act_addr_s { uint32_t sp, node, site, at; uint8_t held, perm; uint64_t addr, size, oid; } *ad;
-    uint32_t  n_ad, cap_ad;
+     * keeping its claims out of them (pyvm apart_blob), or NULL. Bug 29:
+     * id names an entry (ad[] moves); ci is its claim's index in the
+     * node's quads; refs counts the objects carrying it (pyvm addr_refs);
+     * ended: its claimer ended while it was carried. */
+    struct act_addr_s { uint32_t sp, node, site, at, id, ci, refs; uint8_t held, perm, ended;
+                        uint64_t addr, size, oid; } *ad;
+    uint32_t  n_ad, cap_ad, ad_seq;
     /* the image's MEMMAP (pyvm set_regions), parsed at the first contiguous
      * claim (A9b2): mm_state 0 not yet, 1 parsed, -1 none */
     jv        mm;
@@ -1059,6 +1070,7 @@ static void actrun_release(zbc_actrun_t *r) {
         }
         free(r->par);
         free(r->bobj); free(r->bval); free(r->cl); free(r->ad); free(r->bpin);
+        free(r->bal); free(r->nobj);
         act_sq_free(r);
         for (uint32_t i = 0; i < r->shp.n_shape; i++) free(r->shp.shape[i].ports);
         free(r->shp.shape); free(r->shp.node);
@@ -3098,7 +3110,23 @@ static int act_pick(interp_locals_t *L, uint32_t ci, const uint8_t *en,
                 }
             tried++;
             int sr = act_attempt(L, ci, en, pin_var, pin_val, m, seed, vals, adds);
-            if (sr == ZBC_SOLVER_OK) { act_bpicked(r, o); rc = ZBC_OK; goto out; }
+            if (sr == ZBC_SOLVER_OK) {
+                act_bpicked(r, o);
+                rc = ZBC_OK;
+                if (o->nal) {
+                    /* bug 29: it holds the object's claims while it runs */
+                    if (r->n_nobj == r->cap_nobj) {
+                        uint32_t c = r->cap_nobj ? 2 * r->cap_nobj : 8;
+                        void *p = realloc(r->nobj, c * sizeof(*r->nobj));
+                        if (!p) { rc = ZBC_ERR_SOLVE_FAIL; goto out; }
+                        r->nobj = p; r->cap_nobj = c;
+                    }
+                    o->run++;
+                    r->nobj[r->n_nobj].node = node;
+                    r->nobj[r->n_nobj++].id = o->id;
+                }
+                goto out;
+            }
             if (sr != ZBC_SOLVER_UNSAT) goto out;
         }
         times = nxt + 1;
@@ -3488,6 +3516,7 @@ static int act_addr_claim(interp_locals_t *L, uint32_t node) {
         h->sp = e[0]; h->node = node; h->site = r->by_site[node]; h->at = r->clock;
         h->held = 1; h->perm = e[3] != ACT_NONE && L->obj->slots[e[3]] != 0;
         h->addr = addr; h->size = L->obj->slots[e[2]];
+        h->id = ++r->ad_seq; h->ci = c; h->refs = 0; h->ended = 0;
         {   /* A11b2: the owner log, as pyvm's ledger entry (stim, type_qname) */
             const zbc_actnode *nd = zbc_act_node(L->img, L->act, node);
             h->oid = stim_own_add(L->host ? L->host->stims : NULL, L->stim,
@@ -3498,28 +3527,74 @@ static int act_addr_claim(interp_locals_t *L, uint32_t node) {
     return ZBC_OK;
 }
 
-/* pyvm Activation._addr_release at `node`'s end: its non-permanent ledger
- * entries become released ones, keeping the latest of each (moved last:
- * pyvm's released dict is in release order). */
-static void act_addr_release(zbc_actrun_t *r, uint32_t node, zbc_stims_t *st) {
-    for (uint32_t k = 0; k < r->n_ad; ) {
-        struct act_addr_s h = r->ad[k];
-        if (!h.held || h.perm || h.node != node) { k++; continue; }
-        stim_own_release(st, h.oid);
-        uint32_t j;
-        for (j = 0; j < r->n_ad; j++) {
-            const struct act_addr_s *o = &r->ad[j];
-            if (!o->held && o->sp == h.sp && o->node == h.node && o->site == h.site
-                    && o->addr == h.addr && o->size == h.size) break;
-        }
-        if (j < r->n_ad && r->ad[j].at < h.at) r->ad[j].at = h.at;
-        memmove(&r->ad[k], &r->ad[k + 1], (r->n_ad - k - 1) * sizeof(h));
-        r->n_ad--;
-        if (j == r->n_ad + 1) {
-            h.held = 0;
-            r->ad[r->n_ad++] = h;
+/* pyvm's released dict: (space, node, site, addr, size) of `h` with
+ * `node`, `site` keeps the latest `at`; a new key goes last. */
+static int act_addr_rel_key(zbc_actrun_t *r, const struct act_addr_s *h,
+                            uint32_t node, uint32_t site, uint32_t at) {
+    for (uint32_t j = 0; j < r->n_ad; j++) {
+        struct act_addr_s *o = &r->ad[j];
+        if (!o->held && o->sp == h->sp && o->node == node && o->site == site
+                && o->addr == h->addr && o->size == h->size) {
+            if (o->at < at) o->at = at;
+            return ZBC_OK;
         }
     }
+    if (r->n_ad == r->cap_ad) {
+        uint32_t cap = r->cap_ad ? 2 * r->cap_ad : 8;
+        void *p = realloc(r->ad, cap * sizeof(*r->ad));
+        if (!p) return ZBC_ERR_SOLVE_FAIL;
+        r->ad = p; r->cap_ad = cap;
+    }
+    struct act_addr_s *o = &r->ad[r->n_ad++];
+    *o = *h;
+    o->node = node; o->site = site; o->at = at;
+    o->held = 0; o->refs = 0; o->ended = 0;
+    return ZBC_OK;
+}
+
+/* pyvm Activation._addr_release: live ledger entry ad[k] is released, its
+ * last holder `node` ending; a holder not its claimer is keyed too, so
+ * claims concurrent with it keep out (act_apart). */
+static int act_addr_free(zbc_actrun_t *r, uint32_t k, uint32_t node, zbc_stims_t *st) {
+    struct act_addr_s h = r->ad[k];
+    stim_own_release(st, h.oid);
+    memmove(&r->ad[k], &r->ad[k + 1], (r->n_ad - k - 1) * sizeof(h));
+    r->n_ad--;
+    int rc = act_addr_rel_key(r, &h, h.node, h.site, h.at);
+    if (rc == ZBC_OK && node != h.node)
+        rc = act_addr_rel_key(r, &h, node, r->by_site[node], r->clock);
+    return rc;
+}
+
+/* The live ledger entry with id `id`, or ACT_NONE. */
+static uint32_t act_addr_find(const zbc_actrun_t *r, uint32_t id) {
+    for (uint32_t k = 0; k < r->n_ad; k++)
+        if (r->ad[k].held && r->ad[k].id == id) return k;
+    return ACT_NONE;
+}
+
+/* pyvm Activation._addr_drop: a carrier of entry `id` lets go of it; the
+ * last one releases it if its claimer has ended. */
+static int act_addr_drop(zbc_actrun_t *r, uint32_t id, uint32_t node, zbc_stims_t *st) {
+    uint32_t k = act_addr_find(r, id);
+    if (k == ACT_NONE || !r->ad[k].refs) return ZBC_OK;
+    if (--r->ad[k].refs || !r->ad[k].ended) return ZBC_OK;
+    return act_addr_free(r, k, node, st);
+}
+
+/* pyvm Activation.exit_node's address release at `node`'s end: its
+ * non-permanent ledger entries become released ones, keeping the latest of
+ * each (moved last: pyvm's released dict is in release order); one an
+ * object carries on (refs) waits for it (bug 29). */
+static int act_addr_release(zbc_actrun_t *r, uint32_t node, zbc_stims_t *st) {
+    for (uint32_t k = 0; k < r->n_ad; ) {
+        struct act_addr_s *h = &r->ad[k];
+        if (!h->held || h->perm || h->ended || h->node != node) { k++; continue; }
+        if (h->refs) { h->ended = 1; k++; continue; }
+        int rc = act_addr_free(r, k, node, st);
+        if (rc != ZBC_OK) return rc;
+    }
+    return ZBC_OK;
 }
 
 
@@ -3832,17 +3907,79 @@ static uint32_t act_pool_for(const zbc_image_t *img, uint32_t l0, uint32_t n,
     return ACT_NONE;
 }
 
-/* pyvm Activation.exit_node for a node that ran to its end: its state
- * outputs become their pools' current objects (12.5), and its buffer
- * outputs join their pools' unconsumed objects, for picks (d4). */
-static int act_exit_node(interp_locals_t *L) {
+/* The claims buffer output `ref` of node `n` carries (bug 29): the carry
+ * list after its contiguous entries is k, then k (quad index, output ref). */
+static int act_addr_carries(const zbc_image_t *img, const zbc_actnode *n,
+                            uint32_t ci, uint32_t ref) {
+    const uint32_t *q = act_addr_quads(img, n);
+    if (!q) return 0;
+    const uint32_t *g = q + 1 + 4 * q[0];
+    uint32_t m = *g++;
+    for (uint32_t i = 0; i < m; i++) g += 4 + 2 * g[3];
+    for (uint32_t i = 0, k = *g++; i < k; i++, g += 2)
+        if (g[0] == ci && g[1] == ref) return 1;
+    return 0;
+}
+
+/* pyvm Activation._output_allocs (own claims; flow carry is refused at
+ * load): `o` carries `node`'s live non-permanent claims whose index its
+ * output `ref` lists, each held (refs) until the object is retired. */
+static int act_output_allocs(interp_locals_t *L, uint32_t node, uint32_t ref,
+                             struct act_bobj_s *o) {
+    zbc_actrun_t *r = L->ar;
+    const zbc_actnode *n = zbc_act_node(L->img, L->act, node);
+    o->al0 = r->n_bal; o->nal = 0;
+    for (uint32_t k = 0; k < r->n_ad; k++) {
+        struct act_addr_s *h = &r->ad[k];
+        if (!h->held || h->perm || h->ended || h->node != node
+                || !act_addr_carries(L->img, n, h->ci, ref)) continue;
+        if (r->n_bal == r->cap_bal) {
+            uint32_t c = r->cap_bal ? 2 * r->cap_bal : 8;
+            void *p = realloc(r->bal, c * sizeof(uint32_t));
+            if (!p) return ZBC_ERR_SOLVE_FAIL;
+            r->bal = p; r->cap_bal = c;
+        }
+        r->bal[r->n_bal++] = h->id;
+        h->refs++;
+        o->nal++;
+    }
+    return ZBC_OK;
+}
+
+/* The buffer object with id `id`, or NULL. */
+static struct act_bobj_s *act_bobj_by_id(zbc_actrun_t *r, uint32_t id) {
+    for (uint32_t i = 0; i < r->n_bobj; i++)
+        if (r->bobj[i].id == id) return &r->bobj[i];
+    return NULL;
+}
+
+/* pyvm Activation._obj_done: a consumer (`node`) of carrying object `id`
+ * ends. Once one has completed and none runs, the object is retired: no
+ * later input picks it, and the claims it carries are let go. */
+static int act_obj_done(zbc_actrun_t *r, uint32_t id, uint32_t node, zbc_stims_t *st) {
+    struct act_bobj_s *o = act_bobj_by_id(r, id);
+    if (!o) return ZBC_OK;
+    if (o->run) o->run--;
+    o->done++;
+    if (o->run) return ZBC_OK;
+    struct act_bobj_s *last = act_bfind(r, o->pid, o->cons, act_bcount(r, o->pid, o->cons) - 1);
+    if (last && last != o) last->pos = o->pos;
+    uint32_t al0 = o->al0, nal = o->nal;
+    memmove(o, o + 1, (size_t)(&r->bobj[r->n_bobj] - (o + 1)) * sizeof(*o));
+    r->n_bobj--;
+    for (uint32_t i = 0; i < nal; i++) {
+        int rc = act_addr_drop(r, r->bal[al0 + i], node, st);
+        if (rc != ZBC_OK) return rc;
+    }
+    return ZBC_OK;
+}
+
+/* pyvm Activation.publish_buffers: `n`'s buffer outputs join their pools'
+ * unconsumed objects, for picks (d4), each carrying its claims (bug 29). */
+static int act_publish_buffers(interp_locals_t *L, const zbc_actnode *n) {
     const zbc_image_t *img = L->img;
     const zbc_act *a = L->act;
     zbc_actrun_t *r = L->ar;
-    if (L->node >= a->n_nodes) return ZBC_OK;
-    act_release(r, L->node);
-    act_addr_release(r, L->node, L->host ? L->host->stims : NULL);
-    const zbc_actnode *n = zbc_act_node(img, a, L->node);
     for (uint32_t k = 0; k < n->n_bwrites; k++) {
         const zbc_actwrite *w = zbc_act_write(img, n->bwrite0 + k);
         uint32_t pid = act_pool_for(img, w->pool0, w->n_pools, L->comp);
@@ -3868,8 +4005,35 @@ static int act_exit_node(interp_locals_t *L) {
             if (src[i] >= L->obj->n) return ZBC_ERR_OOB_FIELD;
             r->bval[r->n_bval++] = L->obj->slots[src[i]];
         }
+        o->id = ++r->bobj_seq; o->run = o->done = 0;
+        int rc = act_output_allocs(L, L->node, w->ref, o);
+        if (rc != ZBC_OK) return rc;
         r->n_bobj++;
     }
+    return ZBC_OK;
+}
+
+/* pyvm Activation.exit_node for a node that ran to its end: its state
+ * outputs become their pools' current objects (12.5), and its buffer
+ * outputs join their pools' unconsumed objects, for picks (d4). */
+static int act_exit_node(interp_locals_t *L) {
+    const zbc_image_t *img = L->img;
+    const zbc_act *a = L->act;
+    zbc_actrun_t *r = L->ar;
+    if (L->node >= a->n_nodes) return ZBC_OK;
+    zbc_stims_t *st = L->host ? L->host->stims : NULL;
+    act_release(r, L->node);
+    const zbc_actnode *n = zbc_act_node(img, a, L->node);
+    int rc = act_publish_buffers(L, n);
+    if (rc == ZBC_OK) rc = act_addr_release(r, L->node, st);
+    for (uint32_t k = 0; k < r->n_nobj && rc == ZBC_OK; ) {
+        if (r->nobj[k].node != L->node) { k++; continue; }
+        uint32_t id = r->nobj[k].id;
+        memmove(&r->nobj[k], &r->nobj[k + 1], (r->n_nobj - k - 1) * sizeof(*r->nobj));
+        r->n_nobj--;
+        rc = act_obj_done(r, id, L->node, st);
+    }
+    if (rc != ZBC_OK) return rc;
     for (uint32_t k = 0; k < n->n_swrites; k++) {
         const zbc_actwrite *w = zbc_act_write(img, n->swrite0 + k);
         uint32_t pid = act_pool_for(img, w->pool0, w->n_pools, L->comp);
