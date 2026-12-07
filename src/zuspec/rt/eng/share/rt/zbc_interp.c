@@ -672,6 +672,36 @@ uint32_t zbc_dbg_frames(const zbc_dbg_t *d, uint32_t thread_id, zbc_dbg_frame_t 
 #define ACT_KIND_SELECT_BRANCH 5u   /* .. IF_THEN, IF_ELSE, MATCH_CASE, */
 #define ACT_KIND_LOOP_BODY 9u       /* LOOP_BODY: the committing kinds */
 
+/* 3.1d-1d-2: an activation's shape section (zbc_act shape0, read as be-bc
+ * model.py shapes(): pyvm's tree.shapes, shape_nodes, shape_templates and
+ * the cones' read sets). Lists point into the image's u32 list; names are
+ * string ids. */
+typedef struct act_sport_s {
+    uint32_t field, kind, output, np, nn, nc;
+    const uint32_t *slots, *index;   /* [np] */
+    const uint32_t *names, *rand;    /* [nn] */
+    const uint32_t *cands;           /* [4 * nc]: inst, action, field, flag */
+} act_sport_t;
+typedef struct act_shape_s {
+    uint32_t inst, action, ns, np;
+    const uint32_t *slots;           /* [ns] */
+    act_sport_t *ports;              /* [np] */
+} act_shape_t;
+typedef struct act_snode_s {
+    uint32_t p, k, action, nv, nr, ncomp;
+    const uint8_t *tmpl;             /* the template blob (a dvs problem), or NULL */
+    uint32_t size;
+    const uint32_t *reads;           /* [nr] */
+    const uint32_t *comp;            /* [4 * ncomp]: var, comp slot, width, signed */
+} act_snode_t;
+typedef struct act_shapes_s {
+    int state;                       /* 0 not read, 1 read, -1 bad or none */
+    uint32_t n_shape, n_node, n_cvs;
+    act_shape_t *shape;
+    act_snode_t *node;
+    const uint32_t *cvs;             /* n_cvs read-set groups: cid, nc, nc x (n, ids) */
+} act_shapes_t;
+
 /* The run state of one activation (P4.10d), as pyvm's Activation: per node
  * committed / started / the site it was traversed through, per site fired,
  * per scope entered and when, and per cone its last solution (witness:
@@ -743,6 +773,8 @@ typedef struct zbc_actrun_s {
      * producer is pinned to, so its consumer accepts what it writes. */
     struct act_bpin_s { uint32_t node, slot; uint64_t val; } *bpin;
     uint32_t  n_bpin, cap_bpin;
+    /* 3.1d-1d: the shape section, decoded at first use (act_shapes) */
+    act_shapes_t shp;
 } zbc_actrun_t;
 
 static int act_slots_has(const struct act_slots_s *x, uint32_t slot) {
@@ -1018,6 +1050,8 @@ static void actrun_release(zbc_actrun_t *r) {
         }
         free(r->par);
         free(r->bobj); free(r->bval); free(r->cl); free(r->ad); free(r->bpin);
+        for (uint32_t i = 0; i < r->shp.n_shape; i++) free(r->shp.shape[i].ports);
+        free(r->shp.shape); free(r->shp.node);
         if (r->mm_state > 0) jfree(&r->mm);
         free(r->attr_held.s); free(r->attr_claimed.s); free(r);
     }
@@ -1908,6 +1942,145 @@ static int act_bpin_add(zbc_actrun_t *r, uint32_t node, uint32_t slot, uint64_t 
     return 1;
 }
 
+/* A cursor over the image's u32 list, as the reader's take(): NULL once
+ * it would run past the list. */
+typedef struct { const uint32_t *l; uint32_t at, end; int bad; } act_take_t;
+
+static const uint32_t *act_take(act_take_t *t, uint32_t n) {
+    if (t->bad || n > t->end - t->at) { t->bad = 1; return NULL; }
+    const uint32_t *x = t->l + t->at;
+    t->at += n;
+    return x;
+}
+
+static uint32_t act_take1(act_take_t *t) {
+    const uint32_t *x = act_take(t, 1);
+    return x ? *x : 0;
+}
+
+/* Decode the shape section of activation `a` into S. 1: read; -1: bad. */
+static int act_shapes_read(const zbc_image_t *img, const zbc_act *a, act_shapes_t *S) {
+    act_take_t t = { img->actlist, a->shape0, img->acttab->n_u32, 0 };
+    for (uint32_t g = 0, n = act_take1(&t); g < n && !t.bad; g++) {   /* stream groups */
+        act_take(&t, 2);
+        for (uint32_t m = act_take1(&t); m-- && !t.bad;) {
+            act_take1(&t);
+            act_take(&t, act_take1(&t));
+        }
+    }
+    uint32_t ns = act_take1(&t);
+    if (t.bad || ns > t.end) return -1;
+    S->shape = (act_shape_t *)calloc(ns + 1, sizeof(act_shape_t));
+    if (!S->shape) return -1;
+    for (uint32_t i = 0; i < ns && !t.bad; i++) {
+        act_shape_t *s = &S->shape[S->n_shape++];
+        s->inst = act_take1(&t); s->action = act_take1(&t); s->ns = act_take1(&t);
+        s->slots = act_take(&t, s->ns);
+        s->np = act_take1(&t);
+        if (t.bad || s->np > t.end) return -1;
+        s->ports = (act_sport_t *)calloc(s->np + 1, sizeof(act_sport_t));
+        if (!s->ports) return -1;
+        for (uint32_t j = 0; j < s->np && !t.bad; j++) {
+            act_sport_t *o = &s->ports[j];
+            o->field = act_take1(&t); o->kind = act_take1(&t);
+            o->output = act_take1(&t); o->np = act_take1(&t);
+            o->slots = act_take(&t, o->np); o->index = act_take(&t, o->np);
+            o->nn = act_take1(&t);
+            o->names = act_take(&t, o->nn); o->rand = act_take(&t, o->nn);
+            o->nc = act_take1(&t);
+            o->cands = act_take(&t, 4 * (uint64_t)o->nc > t.end ? t.end + 1 : 4 * o->nc);
+        }
+    }
+    uint32_t nn = act_take1(&t);
+    if (t.bad || nn > t.end) return -1;
+    S->node = (act_snode_t *)calloc(nn + 1, sizeof(act_snode_t));
+    if (!S->node) return -1;
+    for (uint32_t i = 0; i < nn && !t.bad; i++) {
+        act_snode_t *x = &S->node[S->n_node++];
+        const uint32_t *h = act_take(&t, 7);
+        if (!h) break;
+        x->p = h[0]; x->k = h[1]; x->action = h[2]; x->nv = h[5]; x->nr = h[6];
+        x->size = h[4];
+        if (h[3] != ACT_NONE) {
+            if (h[3] > img->acttab->blob_size || h[4] > img->acttab->blob_size - h[3]) return -1;
+            x->tmpl = zbc_act_blob(img, h[3]);
+        }
+        x->reads = act_take(&t, x->nr);
+        x->ncomp = act_take1(&t);
+        x->comp = act_take(&t, 4 * (uint64_t)x->ncomp > t.end ? t.end + 1 : 4 * x->ncomp);
+    }
+    S->n_cvs = act_take1(&t);
+    S->cvs = t.l + t.at;
+    for (uint32_t i = 0; i < S->n_cvs && !t.bad; i++) {
+        act_take1(&t);
+        for (uint32_t c = act_take1(&t); c-- && !t.bad;) act_take(&t, act_take1(&t));
+    }
+    return t.bad ? -1 : 1;
+}
+
+static void act_shapes_dump(const zbc_image_t *img, const act_shapes_t *S) {
+#define SN(x) (zbc_image_act_str(img, (x)) ? zbc_image_act_str(img, (x)) : "?")
+    for (uint32_t i = 0; i < S->n_shape; i++) {
+        const act_shape_t *s = &S->shape[i];
+        fprintf(stderr, "shape (%u, %s) slots", s->inst, SN(s->action));
+        for (uint32_t j = 0; j < s->ns; j++) fprintf(stderr, " %u", s->slots[j]);
+        fprintf(stderr, "\n");
+        for (uint32_t j = 0; j < s->np; j++) {
+            const act_sport_t *o = &s->ports[j];
+            fprintf(stderr, "  port %s %s out=%u slots", SN(o->field), SN(o->kind), o->output);
+            for (uint32_t k = 0; k < o->np; k++) fprintf(stderr, " %u/%u", o->slots[k], o->index[k]);
+            fprintf(stderr, " names");
+            for (uint32_t k = 0; k < o->nn; k++) fprintf(stderr, " %s%s", SN(o->names[k]), o->rand[k] ? "*" : "");
+            fprintf(stderr, " cands");
+            for (uint32_t k = 0; k < o->nc; k++)
+                fprintf(stderr, " (%u,%s,%s,%u)", o->cands[4 * k], SN(o->cands[4 * k + 1]),
+                        SN(o->cands[4 * k + 2]), o->cands[4 * k + 3]);
+            fprintf(stderr, "\n");
+        }
+    }
+    for (uint32_t i = 0; i < S->n_node; i++) {
+        const act_snode_t *x = &S->node[i];
+        fprintf(stderr, "node %u k=%u %s tmpl=%s size=%u nv=%u reads", x->p, x->k, SN(x->action),
+                x->tmpl ? "y" : "N", x->size, x->nv);
+        for (uint32_t j = 0; j < x->nr; j++) fprintf(stderr, " %u", x->reads[j]);
+        fprintf(stderr, " comp");
+        for (uint32_t j = 0; j < x->ncomp; j++)
+            fprintf(stderr, " (%u,%u,%u,%u)", x->comp[4 * j], x->comp[4 * j + 1],
+                    x->comp[4 * j + 2], x->comp[4 * j + 3]);
+        fprintf(stderr, "\n");
+    }
+    fprintf(stderr, "cvs %u\n", S->n_cvs);
+#undef SN
+}
+
+/* The activation's shape tables (pyvm tree.shapes ...), NULL when it has
+ * none or they cannot be read. ZBC_SHAPE_DUMP=1 prints them to stderr. */
+static const act_shapes_t *act_shapes(interp_locals_t *L) {
+    act_shapes_t *S = &L->ar->shp;
+    if (S->state == 0) {
+        S->state = L->act->shape0 ? act_shapes_read(L->img, L->act, S) : -1;
+        if (S->state > 0 && getenv("ZBC_SHAPE_DUMP")) act_shapes_dump(L->img, S);
+    }
+    return S->state > 0 ? S : NULL;
+}
+
+/* The shape of (instance, action string id) (pyvm tree.shapes.table). */
+static const act_shape_t *act_shape_find(const zbc_image_t *img, const act_shapes_t *S,
+                                         uint32_t inst, uint32_t action) {
+    for (uint32_t i = 0; i < S->n_shape; i++)
+        if (S->shape[i].inst == inst && (S->shape[i].action == action
+                || !strcmp(zbc_image_act_str(img, S->shape[i].action), zbc_image_act_str(img, action))))
+            return &S->shape[i];
+    return NULL;
+}
+
+/* Shape node p's row (pyvm shape_nodes[p], shape_templates[p]), or NULL. */
+static const act_snode_t *act_snode_find(const act_shapes_t *S, uint32_t p) {
+    for (uint32_t i = 0; i < S->n_node; i++)
+        if (S->node[i].p == p) return &S->node[i];
+    return NULL;
+}
+
 #define ACT_PROBE_TRIES 8
 
 /* pyvm arranges producer and consumer in one solve; here, for a few seeds
@@ -2070,6 +2243,7 @@ static uint32_t act_shape_next(interp_locals_t *L, const zbc_actpick *pk, uint64
     zbc_actrun_t *r = L->ar;
     const uint32_t *b = zbc_act_list(L->img, pk->infer0);
     uint32_t inst = ACT_NONE, nl = 0, i = 0;
+    (void)act_shapes(L);   /* 3.1d-1d-3 arranges from these */
     for (uint32_t g = 0; g < pk->n_infer; g++) {
         if (b[i] == L->comp) inst = L->comp;
         i += 2 + b[i + 1];
