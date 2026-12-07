@@ -106,6 +106,7 @@ package zsp_rt_bc_pkg;
   import "DPI-C" context function void    zbrt_dpi_serve_done(chandle e, int n_pass,
                                                                int n_fail);
   import "DPI-C" context function void    zbrt_dpi_set_time(chandle e, longint unsigned t_fs);
+  import "DPI-C" context function string  zbrt_dpi_trace(chandle e, string dir, string name);
   import "DPI-C" context function int     zbrt_dpi_dbg_wait(chandle e, string why);
 
   class zsp_rt_bc extends zsp_rt_bc_base;
@@ -440,6 +441,15 @@ package zsp_rt_bc_pkg;
 
     virtual function void set_time(longint unsigned t_fs);
       zbrt_dpi_set_time(e, t_fs);
+    endfunction
+
+    // Trace run `name` to `dir`/<name>.pstrace (the binary form, each
+    // event with its sim time); "" `name` ends the trace. The file, or ""
+    // (error(0) says why).
+    virtual function string trace(string dir, string name);
+      if (e == null) return "";
+      zbrt_dpi_set_time(e, zsp_rt_bc_now_fs());
+      return zbrt_dpi_trace(e, dir, name);
     endfunction
   endclass
 

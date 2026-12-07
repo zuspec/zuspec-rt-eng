@@ -77,6 +77,9 @@ typedef struct zbc_ev_sink_s {
     uint32_t     *slots;      /* hash slots: id + 1, 0 = empty */
     uint32_t      n_slots;
     int           started;    /* the header is written */
+    /* When set, each record's extras are {"t": *clock} (a simulator's
+     * time in fs, as pyvm's sim traces carry it); NULL: no extras. */
+    const uint64_t *clock;
 } zbc_ev_sink_t;
 
 /* Set up `s` (no events watched yet) and write nothing. */
@@ -109,8 +112,8 @@ static inline uint32_t zbc_ev_mask(const zbc_ev_sink_t *s, uint32_t coro) {
 
 /* Building a record: begin, then the detail map (zbc_ev_map with its pair
  * count, then each key in sorted order and its value), then end. Lists:
- * zbc_ev_list with the count, then the values. end writes an empty extras
- * map, frames the record and hands it to `out`. */
+ * zbc_ev_list with the count, then the values. end writes the extras
+ * map (empty, or `t` with a clock), frames the record and hands it to `out`. */
 void zbc_ev_begin(zbc_ev_sink_t *s, const char *kind, uint32_t coro, uint32_t src_ref);
 void zbc_ev_map(zbc_ev_sink_t *s, uint32_t n);
 void zbc_ev_list(zbc_ev_sink_t *s, uint32_t n);

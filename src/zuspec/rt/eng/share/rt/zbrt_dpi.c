@@ -48,6 +48,10 @@ typedef struct {
     int         msg_sev;
     uint64_t    traversals;     /* A3b: action objects made (new_obj) */
     int         seed_root;      /* traverse_seed=root: all take `seed` */
+    zbc_ev_sink_t *load_sink;   /* opts trace=<file>, or NULL */
+    zbc_ev_sink_t *run_sink;    /* zbrt_dpi_trace's, or NULL */
+    FILE          *run_fp;
+    char           run_path[1024];
 } dpi_eng_t;
 
 #define MAX_ENGINES 16
@@ -118,25 +122,25 @@ static void ev_fwrite(void *ctx, const uint8_t *p, size_t n) {
     fwrite(p, 1, n, (FILE *)ctx);
 }
 
-static void trace_to(zbrt_t *e, const char *opts, const char *image,
-                     uint64_t seed) {
+static zbc_ev_sink_t *trace_to(zbrt_t *e, const char *opts, const char *image,
+                                uint64_t seed) {
     const char *t = opts ? strstr(opts, "trace=") : NULL;
-    if (t == NULL || (t > opts && t[-1] != ',')) return;    /* not trace_mask= */
+    if (t == NULL || (t > opts && t[-1] != ',')) return NULL; /* not trace_mask= */
     t += 6;
     char path[1024];
     size_t n = strcspn(t, ",");
-    if (n == 0 || n >= sizeof(path)) return;
+    if (n == 0 || n >= sizeof(path)) return NULL;
     memcpy(path, t, n);
     path[n] = 0;
     FILE *fp = fopen(path, "wb");
     if (fp == NULL) {
         fprintf(stderr, "PSSVM-ERROR: trace %s: %s\n", path, strerror(errno));
-        return;
+        return NULL;
     }
     zbc_ev_sink_t *s = zbc_ev_new(ev_fwrite, fp);
     if (s == NULL) {
         fclose(fp);
-        return;
+        return NULL;
     }
     const char *m = strstr(opts, "trace_mask=");
     zbc_ev_watch(s, m ? (uint32_t)strtoul(m + 11, NULL, 0) : ZBC_EV_ALL, -1);
@@ -145,6 +149,7 @@ static void trace_to(zbrt_t *e, const char *opts, const char *image,
     uint64_t    iv[2] = {0, seed};
     zbc_ev_header_int(s, k, v, iv, 2);
     zbrt_set_events(e, s);
+    return s;
 }
 
 /* The value of option `key=` in comma-separated `opts` (a whole key, so
@@ -200,7 +205,7 @@ void *zbrt_dpi_load(const char *path, const char *opts) {
     } else if (zbrt_meta(e, "pssc.native")) {
         zbrt_set_host_apis(e, "pssunit_pkg");
     }
-    trace_to(e, opts, path, d->seed);
+    d->load_sink = trace_to(e, opts, path, d->seed);
     remember_image(e, path);
     g_engs[slot] = d;
     return e;
@@ -1388,6 +1393,73 @@ void zbrt_dpi_serve_done(void *e, int n_pass, int n_fail) {
     free(s->run_seq);
     free(s->run_sel);
     s->run_seq = s->run_sel = NULL;
+}
+
+/* Trace run `name` (pssvm `+pssvm.trace=DIR`): every event of `e` goes to
+ * `<dir>/<name>.pstrace` (`::` spelled `.`, any other character a file
+ * name should not hold `_`, as pyvm's trace_path), the binary form with
+ * header keys `image`, `test` = name and `seed`, each record with `t`, the
+ * sim time in fs (zbrt_dpi_set_time). A trace already open ends first; ""
+ * `name` only ends it (events go back to the load option's `trace=`).
+ * Returns the file, or "" (zbrt_dpi_error(e, NULL) says why). */
+const char *zbrt_dpi_trace(void *e, const char *dir, const char *name) {
+    dpi_eng_t *d = eng_of(e);
+    g_dpi_err[0] = 0;
+    if (d == NULL) {
+        dpi_err("trace: no engine loaded");
+        return "";
+    }
+    if (d->run_sink) {
+        zbrt_set_events(d->e, d->load_sink);
+        zbc_ev_delete(d->run_sink);
+        fclose(d->run_fp);
+        d->run_sink = NULL;
+        d->run_fp = NULL;
+    }
+    if (name == NULL || !*name) return "";
+    if (dir == NULL || !*dir) dir = ".";
+    char file[512];
+    size_t n = 0;
+    for (const char *c = name; *c && n + 1 < sizeof(file); c++) {
+        if (c[0] == ':' && c[1] == ':') {
+            file[n++] = '.';
+            c++;
+        } else {
+            int ok = (*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') ||
+                     (*c >= '0' && *c <= '9') || *c == '_' || *c == '.' || *c == '-';
+            file[n++] = ok ? *c : '_';
+        }
+    }
+    file[n] = 0;
+    if (mkdir(dir, 0777) != 0 && errno != EEXIST) {
+        dpi_err("trace: cannot make %s: %s", dir, strerror(errno));
+        return "";
+    }
+    snprintf(d->run_path, sizeof(d->run_path), "%s/%s.pstrace", dir, file);
+    FILE *fp = fopen(d->run_path, "wb");
+    if (fp == NULL) {
+        dpi_err("trace: %s: %s", d->run_path, strerror(errno));
+        return "";
+    }
+    /* Unbuffered (one write per record): a simulator's $finish need not
+     * run exit handlers, so a trace nobody ends must still have every event. */
+    setvbuf(fp, NULL, _IONBF, 0);
+    zbc_ev_sink_t *s = zbc_ev_new(ev_fwrite, fp);
+    if (s == NULL) {
+        fclose(fp);
+        dpi_err("trace: out of memory");
+        return "";
+    }
+    zbc_ev_watch(s, ZBC_EV_ALL, -1);
+    s->clock = &g_now_fs;
+    const char *k[3] = {"image", "seed", "test"};
+    const char *v[3] = {image_of(d->e), NULL, name};
+    uint64_t    iv[3] = {0, d->seed, 0};
+    zbc_ev_header_int(s, k, v, iv, 3);
+    d->run_sink = s;
+    d->run_fp = fp;
+    zbrt_set_events(d->e, s);
+    return d->run_path;
 }
 
 /* The sim time (fs) the events carry from now on. */
