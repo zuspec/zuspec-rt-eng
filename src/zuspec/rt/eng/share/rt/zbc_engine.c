@@ -111,11 +111,11 @@ static int act_reads_list(const zbc_image_t *img) {
 }
 
 /* A node of img's activations carries address claims in a way the C engine
- * does not run yet (actnode addr0 carry lists, bug 29): through a relay
- * (flow carry), to a bound consumer (carry bind), or on a state output.
+ * does not run yet (actnode addr0 carry lists, bug 29): on a state output.
  * Refused rather than run with claims that may overlap; transparent claims
  * (zbc_interp.c act_apart, A9b1), contiguous ones (act_addr_place, A9b2)
- * and those buffer outputs carry (act_output_allocs) run. */
+ * and those buffer outputs carry, own or through a relay, and carry binds
+ * (act_output_allocs, act_carry_bound) run. A malformed list is refused. */
 static int act_claims_addrs(const zbc_image_t *img) {
     const zbc_acttab *t = img->acttab;
     if (!t) return 0;
@@ -140,9 +140,19 @@ static int act_claims_addrs(const zbc_image_t *img) {
         for (uint32_t c = 0; c < k; c++, j += 2)
             for (uint32_t s = 0; s < nd->n_swrites; s++)
                 if (zbc_act_write(img, nd->swrite0 + s)->ref == img->actlist[j + 1]) return 1;
-        /* then flow-carry and carry-bind counts */
-        if (j < t->n_u32 && img->actlist[j]) return 1;
-        if (j + 1 < t->n_u32 && img->actlist[j + 1]) return 1;
+        /* then flow carry, f (input ref, output ref), and carry binds, b
+         * (output ref, consumer node, input ref); flow into a state output
+         * is refused */
+        if (j >= t->n_u32) return 1;
+        uint32_t f = img->actlist[j++];
+        if (j + 2 * f >= t->n_u32) return 1;
+        for (uint32_t c = 0; c < f; c++, j += 2)
+            for (uint32_t s = 0; s < nd->n_swrites; s++)
+                if (zbc_act_write(img, nd->swrite0 + s)->ref == img->actlist[j + 1]) return 1;
+        uint32_t b = img->actlist[j++];
+        if (j + 3 * b > t->n_u32) return 1;
+        for (uint32_t c = 0; c < b; c++, j += 3)
+            if (img->actlist[j + 1] >= t->n_nodes) return 1;
     }
     return 0;
 }

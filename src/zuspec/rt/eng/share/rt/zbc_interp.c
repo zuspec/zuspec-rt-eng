@@ -727,14 +727,17 @@ typedef struct zbc_actrun_s {
      * count (pyvm's per-count lists), and its values (bval[val0..+nval]).
      * Bug 29: one carrying address claims (nal > 0: the ledger ids
      * bal[al0..+nal], pyvm obj_allocs) counts its consumers running and
-     * completed (pyvm obj_users); nobj: (node, object id) per pick of one
-     * (pyvm node_objs). */
+     * completed (pyvm obj_users); nobj: (node, input ref, object id) per
+     * pick of one (pyvm node_objs); bnd: (consumer node, input ref, ledger
+     * id) per claim a carry bind hands on (pyvm bound_allocs). */
     struct act_bobj_s { uint32_t pid, cons, pos, val0, nval, id, al0, nal, run, done; } *bobj;
     uint32_t  n_bobj, cap_bobj, n_bval, cap_bval, bobj_seq;
     uint64_t *bval;
     uint32_t *bal, n_bal, cap_bal;
-    struct act_nobj_s { uint32_t node, id; } *nobj;
+    struct act_nobj_s { uint32_t node, ref, id; } *nobj;
     uint32_t  n_nobj, cap_nobj;
+    struct act_nobj_s *bnd;
+    uint32_t  n_bnd, cap_bnd;
     /* pyvm claims (P4.10e1): the claims held now (held) and, per (pool,
      * node, site, instance, lock), the latest released one (pyvm's holds,
      * held_by and released in one list). */
@@ -1070,7 +1073,7 @@ static void actrun_release(zbc_actrun_t *r) {
         }
         free(r->par);
         free(r->bobj); free(r->bval); free(r->cl); free(r->ad); free(r->bpin);
-        free(r->bal); free(r->nobj);
+        free(r->bal); free(r->nobj); free(r->bnd);
         act_sq_free(r);
         for (uint32_t i = 0; i < r->shp.n_shape; i++) free(r->shp.shape[i].ports);
         free(r->shp.shape); free(r->shp.node);
@@ -3111,6 +3114,15 @@ static int act_pick(interp_locals_t *L, uint32_t ci, const uint8_t *en,
             tried++;
             int sr = act_attempt(L, ci, en, pin_var, pin_val, m, seed, vals, adds);
             if (sr == ZBC_SOLVER_OK) {
+                /* fields no cone var reads (a handle the producer's exec
+                 * stored) take the object's values as they are */
+                for (uint32_t s = 0; s < pk->n_slots && s < o->nval; s++) {
+                    uint32_t i = 0;
+                    while (i < cone->n_vars && !(zbc_act_var(img, cone->var0 + i)->node == node
+                                                 && zbc_act_var(img, cone->var0 + i)->slot == ps[s])) i++;
+                    if (i == cone->n_vars && ps[s] < L->obj->n)
+                        L->obj->slots[ps[s]] = r->bval[o->val0 + s];
+                }
                 act_bpicked(r, o);
                 rc = ZBC_OK;
                 if (o->nal) {
@@ -3123,6 +3135,7 @@ static int act_pick(interp_locals_t *L, uint32_t ci, const uint8_t *en,
                     }
                     o->run++;
                     r->nobj[r->n_nobj].node = node;
+                    r->nobj[r->n_nobj].ref = pk->ref;
                     r->nobj[r->n_nobj++].id = o->id;
                 }
                 goto out;
@@ -3907,43 +3920,115 @@ static uint32_t act_pool_for(const zbc_image_t *img, uint32_t l0, uint32_t n,
     return ACT_NONE;
 }
 
-/* The claims buffer output `ref` of node `n` carries (bug 29): the carry
- * list after its contiguous entries is k, then k (quad index, output ref). */
+/* The carry lists of node `n` after its address quads and contiguous
+ * claims (bug 29): k, k (quad index, output ref); f, f (input ref, output
+ * ref); b, b (output ref, consumer node, input ref). NULL if it has none
+ * (a relay may have flow carry and no quads). */
+static const uint32_t *act_carry_list(const zbc_image_t *img, const zbc_actnode *n) {
+    uint32_t end = img->acttab->n_u32, j = n->addr0;
+    if (!j || j >= end) return NULL;
+    j += 1 + 4 * img->actlist[j];
+    if (j >= end) return NULL;
+    uint32_t m = img->actlist[j++];
+    for (uint32_t i = 0; i < m && j + 3 < end; i++) j += 4 + 2 * img->actlist[j + 3];
+    if (j >= end) return NULL;
+    return &img->actlist[j];
+}
+
+/* Whether node `n`'s buffer output `ref` carries its claim `ci`. */
 static int act_addr_carries(const zbc_image_t *img, const zbc_actnode *n,
                             uint32_t ci, uint32_t ref) {
-    const uint32_t *q = act_addr_quads(img, n);
-    if (!q) return 0;
-    const uint32_t *g = q + 1 + 4 * q[0];
-    uint32_t m = *g++;
-    for (uint32_t i = 0; i < m; i++) g += 4 + 2 * g[3];
+    const uint32_t *g = act_carry_list(img, n);
+    if (!g) return 0;
     for (uint32_t i = 0, k = *g++; i < k; i++, g += 2)
         if (g[0] == ci && g[1] == ref) return 1;
     return 0;
 }
 
-/* pyvm Activation._output_allocs (own claims; flow carry is refused at
- * load): `o` carries `node`'s live non-permanent claims whose index its
- * output `ref` lists, each held (refs) until the object is retired. */
-static int act_output_allocs(interp_locals_t *L, uint32_t node, uint32_t ref,
-                             struct act_bobj_s *o) {
-    zbc_actrun_t *r = L->ar;
-    const zbc_actnode *n = zbc_act_node(L->img, L->act, node);
-    o->al0 = r->n_bal; o->nal = 0;
-    for (uint32_t k = 0; k < r->n_ad; k++) {
-        struct act_addr_s *h = &r->ad[k];
-        if (!h->held || h->perm || h->ended || h->node != node
-                || !act_addr_carries(L->img, n, h->ci, ref)) continue;
-        if (r->n_bal == r->cap_bal) {
-            uint32_t c = r->cap_bal ? 2 * r->cap_bal : 8;
-            void *p = realloc(r->bal, c * sizeof(uint32_t));
-            if (!p) return ZBC_ERR_SOLVE_FAIL;
-            r->bal = p; r->cap_bal = c;
-        }
-        r->bal[r->n_bal++] = h->id;
-        h->refs++;
-        o->nal++;
+static struct act_bobj_s *act_bobj_by_id(zbc_actrun_t *r, uint32_t id);
+
+/* Append ledger id `id` to ids[0..*n) (cap *cap) unless it is there. */
+static int act_id_add(uint32_t **ids, uint32_t *n, uint32_t *cap, uint32_t id) {
+    for (uint32_t i = 0; i < *n; i++)
+        if ((*ids)[i] == id) return ZBC_OK;
+    if (*n == *cap) {
+        uint32_t c = *cap ? 2 * *cap : 8;
+        void *p = realloc(*ids, c * sizeof(uint32_t));
+        if (!p) return ZBC_ERR_SOLVE_FAIL;
+        *ids = p; *cap = c;
     }
+    (*ids)[(*n)++] = id;
     return ZBC_OK;
+}
+
+/* pyvm Activation._output_allocs: the ledger ids `node`'s buffer output
+ * `ref` carries, into ids[0..*n): its live non-permanent claims whose index
+ * the output lists, and those its inputs carry to it whose ref the output
+ * carries on (flow carry, LRM 24.8.5; pyvm _input_allocs: picked objects'
+ * and carry-bound ones). */
+static int act_output_allocs(interp_locals_t *L, uint32_t node, uint32_t ref,
+                             uint32_t **ids, uint32_t *n, uint32_t *cap) {
+    zbc_actrun_t *r = L->ar;
+    const zbc_actnode *nd = zbc_act_node(L->img, L->act, node);
+    int rc = ZBC_OK;
+    *n = 0;
+    for (uint32_t k = 0; k < r->n_ad && rc == ZBC_OK; k++) {
+        struct act_addr_s *h = &r->ad[k];
+        if (h->held && !h->perm && !h->ended && h->node == node
+                && act_addr_carries(L->img, nd, h->ci, ref))
+            rc = act_id_add(ids, n, cap, h->id);
+    }
+    const uint32_t *g = act_carry_list(L->img, nd);
+    if (!g) return rc;
+    g += 1 + 2 * g[0];
+    for (uint32_t i = 0, f = *g++; i < f && rc == ZBC_OK; i++, g += 2) {
+        if (g[1] != ref) continue;
+        for (uint32_t j = 0; j < r->n_nobj && rc == ZBC_OK; j++) {
+            if (r->nobj[j].node != node || r->nobj[j].ref != g[0]) continue;
+            struct act_bobj_s *o = act_bobj_by_id(r, r->nobj[j].id);
+            for (uint32_t q = 0; o && q < o->nal && rc == ZBC_OK; q++)
+                rc = act_id_add(ids, n, cap, r->bal[o->al0 + q]);
+        }
+        for (uint32_t j = 0; j < r->n_bnd && rc == ZBC_OK; j++)
+            if (r->bnd[j].node == node && r->bnd[j].ref == g[0])
+                rc = act_id_add(ids, n, cap, r->bnd[j].id);
+    }
+    return rc;
+}
+
+/* Ledger entry `id` gains a carrier (pyvm _addr_hold). */
+static void act_addr_hold(zbc_actrun_t *r, uint32_t id) {
+    for (uint32_t k = 0; k < r->n_ad; k++)
+        if (r->ad[k].held && r->ad[k].id == id) { r->ad[k].refs++; return; }
+}
+
+/* pyvm Activation._carry_bound: `node` ends; each consumer bind tied to an
+ * output carrying claims holds them until that consumer ends. */
+static int act_carry_bound(interp_locals_t *L, uint32_t node) {
+    zbc_actrun_t *r = L->ar;
+    const uint32_t *g = act_carry_list(L->img, zbc_act_node(L->img, L->act, node));
+    if (!g) return ZBC_OK;
+    g += 1 + 2 * g[0];
+    g += 1 + 2 * g[0];
+    uint32_t *ids = NULL, n = 0, cap = 0;
+    int rc = ZBC_OK;
+    for (uint32_t i = 0, b = *g++; i < b && rc == ZBC_OK; i++, g += 3) {
+        rc = act_output_allocs(L, node, g[0], &ids, &n, &cap);
+        for (uint32_t j = 0; j < n && rc == ZBC_OK; j++) {
+            if (r->n_bnd == r->cap_bnd) {
+                uint32_t c = r->cap_bnd ? 2 * r->cap_bnd : 8;
+                void *p = realloc(r->bnd, c * sizeof(*r->bnd));
+                if (!p) { rc = ZBC_ERR_SOLVE_FAIL; break; }
+                r->bnd = p; r->cap_bnd = c;
+            }
+            act_addr_hold(r, ids[j]);
+            r->bnd[r->n_bnd].node = g[1];
+            r->bnd[r->n_bnd].ref = g[2];
+            r->bnd[r->n_bnd++].id = ids[j];
+        }
+    }
+    free(ids);
+    return rc;
 }
 
 /* The buffer object with id `id`, or NULL. */
@@ -4006,8 +4091,23 @@ static int act_publish_buffers(interp_locals_t *L, const zbc_actnode *n) {
             r->bval[r->n_bval++] = L->obj->slots[src[i]];
         }
         o->id = ++r->bobj_seq; o->run = o->done = 0;
-        int rc = act_output_allocs(L, L->node, w->ref, o);
-        if (rc != ZBC_OK) return rc;
+        uint32_t *ids = NULL, nid = 0, cap = 0;
+        int rc = act_output_allocs(L, L->node, w->ref, &ids, &nid, &cap);
+        if (rc == ZBC_OK && r->n_bal + nid > r->cap_bal) {
+            uint32_t c = r->cap_bal ? 2 * r->cap_bal : 8;
+            while (c < r->n_bal + nid) c *= 2;
+            void *p = realloc(r->bal, c * sizeof(uint32_t));
+            if (!p) rc = ZBC_ERR_SOLVE_FAIL;
+            else { r->bal = p; r->cap_bal = c; }
+        }
+        if (rc != ZBC_OK) { free(ids); return rc; }
+        o = &r->bobj[r->n_bobj];
+        o->al0 = r->n_bal; o->nal = nid;
+        for (uint32_t i = 0; i < nid; i++) {
+            act_addr_hold(r, ids[i]);
+            r->bal[r->n_bal++] = ids[i];
+        }
+        free(ids);
         r->n_bobj++;
     }
     return ZBC_OK;
@@ -4025,6 +4125,7 @@ static int act_exit_node(interp_locals_t *L) {
     act_release(r, L->node);
     const zbc_actnode *n = zbc_act_node(img, a, L->node);
     int rc = act_publish_buffers(L, n);
+    if (rc == ZBC_OK) rc = act_carry_bound(L, L->node);
     if (rc == ZBC_OK) rc = act_addr_release(r, L->node, st);
     for (uint32_t k = 0; k < r->n_nobj && rc == ZBC_OK; ) {
         if (r->nobj[k].node != L->node) { k++; continue; }
@@ -4032,6 +4133,13 @@ static int act_exit_node(interp_locals_t *L) {
         memmove(&r->nobj[k], &r->nobj[k + 1], (r->n_nobj - k - 1) * sizeof(*r->nobj));
         r->n_nobj--;
         rc = act_obj_done(r, id, L->node, st);
+    }
+    for (uint32_t k = 0; k < r->n_bnd && rc == ZBC_OK; ) {
+        if (r->bnd[k].node != L->node) { k++; continue; }
+        uint32_t id = r->bnd[k].id;
+        memmove(&r->bnd[k], &r->bnd[k + 1], (r->n_bnd - k - 1) * sizeof(*r->bnd));
+        r->n_bnd--;
+        rc = act_addr_drop(r, id, L->node, st);
     }
     if (rc != ZBC_OK) return rc;
     for (uint32_t k = 0; k < n->n_swrites; k++) {
