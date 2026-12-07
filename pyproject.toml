@@ -14,8 +14,8 @@ authors = [
 ]
 dependencies = [
     # 0.2.0: zbc_format.h's COMP, COV and the other image sections the
-    # engine reads (ZBC_COMP_F_NODE_INST, ZBC_COV_F_ARM).
-    "zuspec-rt-core>=0.2.0",
+    # engine reads (ZBC_COMP_F_NODE_INST, ZBC_COV_F_ARM); 0.3.0: the zbc_act shapes.
+    "zuspec-rt-core>=0.3.0",
 ]
 
 [project.optional-dependencies]
