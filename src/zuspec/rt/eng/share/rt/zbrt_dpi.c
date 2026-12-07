@@ -188,7 +188,8 @@ void *zbrt_dpi_load(const char *path, const char *opts) {
     const char *v = opts ? strstr(opts, "verbosity=") : NULL;
     d->host.message   = msg_put;
     d->host.msg_ctx   = d;
-    d->host.verbosity = v ? (uint32_t)strtoul(v + 10, NULL, 10) : 0;
+    /* pyvm's default: MEDIUM (2), so a LOW or MEDIUM message() prints */
+    d->host.verbosity = v ? (uint32_t)strtoul(v + 10, NULL, 10) : 2;
     zbrt_set_host(e, &d->host);
     /* A2c: `host_apis=a|b` (default: pssunit_pkg on a pssc test image, whose
      * checks the engine serves, as pssc's pyvm face): not the host's imports */
