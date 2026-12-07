@@ -2212,7 +2212,7 @@ static int act_pick(interp_locals_t *L, uint32_t ci, const uint8_t *en,
     }
     zbc_mt_t g;
     zbc_mt_seed(&g, seed);
-    uint32_t times = 0;
+    uint32_t times = 0, tried = 0;
     for (;;) {
         /* the next consumer count (ascending) any of the pools has objects at */
         uint32_t nxt = ACT_NONE;
@@ -2249,6 +2249,7 @@ static int act_pick(interp_locals_t *L, uint32_t ci, const uint8_t *en,
                         break;
                     }
                 }
+            tried++;
             int sr = act_attempt(L, ci, en, pin_var, pin_val, m, seed, vals, adds);
             if (sr == ZBC_SOLVER_OK) { act_bpicked(r, o); rc = ZBC_OK; goto out; }
             if (sr != ZBC_SOLVER_UNSAT) goto out;
@@ -2264,7 +2265,13 @@ static int act_pick(interp_locals_t *L, uint32_t ci, const uint8_t *en,
             r->infer_run = p;
             rc = ACT_INFER_RUN;
         } else if (L->host && L->host->yield) {
-            L->host->yield->err_infer = 1;
+            /* 3.1c-3: the consumer and the objects it tried, for the host
+             * to say so in pyvm's words (pssc _act_unsat) */
+            zbc_yield_t *y = L->host->yield;
+            y->err_infer = 1;
+            y->err_act = a->coro;
+            y->err_infer_node = node;
+            y->err_infer_tried = tried;
         }
     }
 out:
@@ -3054,7 +3061,7 @@ static void note_cone_unsat(interp_locals_t *L, uint32_t ci, const uint8_t *en, 
         /* a state writer's was tried (act_infer_next): the scenario's failure */
         const zbc_actcon *c = zbc_act_con(L->img, cone->con0 + i);
         uint32_t q = c->owner < L->act->n_nodes && L->ar ? L->ar->infer_root[c->owner] : ACT_NONE;
-        if (c->kind == 4 && !(q != ACT_NONE && L->ar->infer_tried[q])) y->err_infer = 1;
+        if (c->kind == 4 && !(q != ACT_NONE && L->ar->infer_tried[q])) y->err_infer = 2;
     }
     uint32_t max = (uint32_t)(sizeof(y->err_en) / sizeof(y->err_en[0])), ne = 0;
     for (uint32_t i = 0; i < nc; i++) ne += en[i] != 0;

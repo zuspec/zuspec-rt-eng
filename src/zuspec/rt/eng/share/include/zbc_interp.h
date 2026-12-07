@@ -195,11 +195,13 @@ typedef struct zbc_yield_s {
     uint32_t  err_par;
     uint32_t  err_par_branch;
     uint32_t  err_par_node;
-    /* 1: that unsat cone holds INFER constraints, which this engine never
-     * puts in force (no inferred node runs until M14): pyvm may well solve
-     * it by inferring an action, so the failure is the engine's, not the
-     * model's, and the host says so. */
+    /* 1: a buffer input no completed object fits and no inferred action
+     * can feed (pyvm "... and no action can be inferred to produce one"):
+     * its node (else 0xFFFFFFFF) and the objects tried, with err_act.
+     * 2: an unsat cone holds a state INFER constraint no writer was tried for. */
     uint32_t  err_infer;
+    uint32_t  err_infer_node;
+    uint32_t  err_infer_tried;
     /* F6.11f: when error()/fatal() stopped the run, its text as pyvm's
      * VMError has it ("error: <text>", "fatal (status N): <text>"); else "". */
     char      err_text[256];
