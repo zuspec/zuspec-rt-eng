@@ -729,7 +729,9 @@ typedef struct zbc_actrun_s {
      * bal[al0..+nal], pyvm obj_allocs) counts its consumers running and
      * completed (pyvm obj_users); nobj: (node, input ref, object id) per
      * pick of one (pyvm node_objs); bnd: (consumer node, input ref, ledger
-     * id) per claim a carry bind hands on (pyvm bound_allocs). */
+     * id) per claim a carry bind hands on (pyvm bound_allocs); sal: (pool,
+     * write number, ledger id) per claim a state output carries, swn[pool]
+     * its writes so far (pyvm state_allocs, the last 2 writes' kept). */
     struct act_bobj_s { uint32_t pid, cons, pos, val0, nval, id, al0, nal, run, done; } *bobj;
     uint32_t  n_bobj, cap_bobj, n_bval, cap_bval, bobj_seq;
     uint64_t *bval;
@@ -738,6 +740,8 @@ typedef struct zbc_actrun_s {
     uint32_t  n_nobj, cap_nobj;
     struct act_nobj_s *bnd;
     uint32_t  n_bnd, cap_bnd;
+    struct act_nobj_s *sal;
+    uint32_t  n_sal, cap_sal, n_swn, *swn;
     /* pyvm claims (P4.10e1): the claims held now (held) and, per (pool,
      * node, site, instance, lock), the latest released one (pyvm's holds,
      * held_by and released in one list). */
@@ -1074,6 +1078,7 @@ static void actrun_release(zbc_actrun_t *r) {
         free(r->par);
         free(r->bobj); free(r->bval); free(r->cl); free(r->ad); free(r->bpin);
         free(r->bal); free(r->nobj); free(r->bnd);
+        free(r->sal); free(r->swn);
         act_sq_free(r);
         for (uint32_t i = 0; i < r->shp.n_shape; i++) free(r->shp.shape[i].ports);
         free(r->shp.shape); free(r->shp.node);
@@ -4031,6 +4036,53 @@ static int act_carry_bound(interp_locals_t *L, uint32_t node) {
     return rc;
 }
 
+/* pyvm Activation._carry_states: `node` ends; each state object it outputs
+ * holds the claims it carries while it is its pool's current object or
+ * `prev` of it; the write lets go of those of the object two writes back. */
+static int act_carry_states(interp_locals_t *L, uint32_t node, zbc_stims_t *st) {
+    const zbc_image_t *img = L->img;
+    zbc_actrun_t *r = L->ar;
+    const zbc_actnode *n = zbc_act_node(img, L->act, node);
+    uint32_t *ids = NULL, nid = 0, cap = 0;
+    int rc = ZBC_OK;
+    for (uint32_t k = 0; k < n->n_swrites && rc == ZBC_OK; k++) {
+        const zbc_actwrite *w = zbc_act_write(img, n->swrite0 + k);
+        uint32_t pid = act_pool_for(img, w->pool0, w->n_pools, L->comp);
+        if (pid >= L->act->n_pools) { rc = ZBC_ERR_SOLVE_FAIL; break; }
+        if (pid >= r->n_swn) {
+            void *p = realloc(r->swn, L->act->n_pools * sizeof(uint32_t));
+            if (!p) { rc = ZBC_ERR_SOLVE_FAIL; break; }
+            r->swn = p;
+            memset(r->swn + r->n_swn, 0, (L->act->n_pools - r->n_swn) * sizeof(uint32_t));
+            r->n_swn = L->act->n_pools;
+        }
+        uint32_t wn = ++r->swn[pid];
+        rc = act_output_allocs(L, node, w->ref, &ids, &nid, &cap);
+        if (rc == ZBC_OK && r->n_sal + nid > r->cap_sal) {
+            uint32_t c = r->cap_sal ? 2 * r->cap_sal : 8;
+            while (c < r->n_sal + nid) c *= 2;
+            void *p = realloc(r->sal, c * sizeof(*r->sal));
+            if (!p) rc = ZBC_ERR_SOLVE_FAIL;
+            else { r->sal = p; r->cap_sal = c; }
+        }
+        for (uint32_t j = 0; j < nid && rc == ZBC_OK; j++) {
+            act_addr_hold(r, ids[j]);
+            r->sal[r->n_sal].node = pid;
+            r->sal[r->n_sal].ref = wn;
+            r->sal[r->n_sal++].id = ids[j];
+        }
+        for (uint32_t j = 0; j < r->n_sal && rc == ZBC_OK && wn > 2; ) {
+            if (r->sal[j].node != pid || r->sal[j].ref + 2 > wn) { j++; continue; }
+            uint32_t id = r->sal[j].id;
+            memmove(&r->sal[j], &r->sal[j + 1], (r->n_sal - j - 1) * sizeof(*r->sal));
+            r->n_sal--;
+            rc = act_addr_drop(r, id, node, st);
+        }
+    }
+    free(ids);
+    return rc;
+}
+
 /* The buffer object with id `id`, or NULL. */
 static struct act_bobj_s *act_bobj_by_id(zbc_actrun_t *r, uint32_t id) {
     for (uint32_t i = 0; i < r->n_bobj; i++)
@@ -4126,6 +4178,7 @@ static int act_exit_node(interp_locals_t *L) {
     const zbc_actnode *n = zbc_act_node(img, a, L->node);
     int rc = act_publish_buffers(L, n);
     if (rc == ZBC_OK) rc = act_carry_bound(L, L->node);
+    if (rc == ZBC_OK) rc = act_carry_states(L, L->node, st);
     if (rc == ZBC_OK) rc = act_addr_release(r, L->node, st);
     for (uint32_t k = 0; k < r->n_nobj && rc == ZBC_OK; ) {
         if (r->nobj[k].node != L->node) { k++; continue; }
