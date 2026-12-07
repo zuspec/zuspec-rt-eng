@@ -775,7 +775,15 @@ typedef struct zbc_actrun_s {
     uint32_t  n_bpin, cap_bpin;
     /* 3.1d-1d: the shape section, decoded at first use (act_shapes) */
     act_shapes_t shp;
+    /* 3.1d-1d-3b (pyvm ShapeInfer.queue/arranged): per consumer arranged
+     * for in its current traversal, its plan and the next item to run;
+     * sq_peek: arrange without keeping the plan (act_select_blocked) */
+    struct act_sq_s *sq;
+    uint32_t  n_sq, cap_sq;
+    uint8_t   sq_peek;
 } zbc_actrun_t;
+
+static void act_sq_free(zbc_actrun_t *r);
 
 static int act_slots_has(const struct act_slots_s *x, uint32_t slot) {
     for (uint32_t i = 0; i < x->n; i++)
@@ -1050,6 +1058,7 @@ static void actrun_release(zbc_actrun_t *r) {
         }
         free(r->par);
         free(r->bobj); free(r->bval); free(r->cl); free(r->ad); free(r->bpin);
+        act_sq_free(r);
         for (uint32_t i = 0; i < r->shp.n_shape; i++) free(r->shp.shape[i].ports);
         free(r->shp.shape); free(r->shp.node);
         if (r->mm_state > 0) jfree(&r->mm);
@@ -2634,6 +2643,57 @@ static void act_plan_dump(const act_plan_t *pl, uint32_t node, int rc) {
     fprintf(stderr, "\n");
 }
 
+struct act_sq_s { uint32_t node, at; act_plan_t pl; };
+
+/* Consumer `node`'s queue: NULL when it was not arranged for in this
+ * traversal (unless `make`, which adds an empty one). */
+static struct act_sq_s *act_sq_of(zbc_actrun_t *r, uint32_t node, int make) {
+    for (uint32_t i = 0; i < r->n_sq; i++)
+        if (r->sq[i].node == node) return &r->sq[i];
+    if (!make) return NULL;
+    if (r->n_sq == r->cap_sq) {
+        uint32_t c = r->cap_sq ? 2 * r->cap_sq : 4;
+        void *p = realloc(r->sq, c * sizeof(*r->sq));
+        if (!p) return NULL;
+        r->sq = p; r->cap_sq = c;
+    }
+    struct act_sq_s *q = &r->sq[r->n_sq++];
+    memset(q, 0, sizeof(*q));
+    q->node = node;
+    return q;
+}
+
+/* pyvm ShapeInfer.done: `node` is solved; its next traversal may arrange again */
+static void act_sq_drop(zbc_actrun_t *r, uint32_t node) {
+    struct act_sq_s *q = act_sq_of(r, node, 0);
+    if (!q) return;
+    act_plan_free(&q->pl);
+    *q = r->sq[--r->n_sq];
+}
+
+static void act_sq_free(zbc_actrun_t *r) {
+    for (uint32_t i = 0; i < r->n_sq; i++) act_plan_free(&r->sq[i].pl);
+    free(r->sq);
+    r->sq = NULL; r->n_sq = r->cap_sq = 0;
+}
+
+static int act_sq_pending(zbc_actrun_t *r, uint32_t node) {
+    const struct act_sq_s *q = act_sq_of(r, node, 0);
+    return q && q->at < q->pl.n;
+}
+
+/* pyvm ShapeInfer.next/_start: the queue's next instance, its values
+ * pinned (pins_for) and its constraints on; ACT_NONE when none is left. */
+static uint32_t act_sq_pop(zbc_actrun_t *r, struct act_sq_s *q) {
+    if (q->at >= q->pl.n) return ACT_NONE;
+    uint32_t i = q->at++, p = q->pl.p[i];
+    for (uint32_t j = 0; j < q->pl.cnt[i]; j++)
+        if (!act_bpin_add(r, p, q->pl.slot[q->pl.at[i] + j], q->pl.val[q->pl.at[i] + j]))
+            return ACT_NONE;
+    r->infer_tried[p] = r->infer_on[p] = 1;
+    return p;
+}
+
 /* The pick listing node `q`'s inferred producers: its own, else (a hidden
  * node, whose producers pyvm draws from shape templates) that of the
  * consumer it was inferred for, up the chain; NULL when there is none. */
@@ -2688,19 +2748,36 @@ static uint32_t act_shape_next(interp_locals_t *L, const zbc_actpick *pk, uint64
         if (b[i] == L->comp) inst = L->comp;
         i += 2 + b[i + 1];
     }
-    if (pk == cpk && act_shapes(L) && getenv("ZBC_SHAPE_DUMP")) {
-        /* 3.1d-1d-3a: pyvm's plan, printed only (-3b runs it) */
-        uint32_t at = 0;
+    if (pk == cpk && act_shapes(L) && dvs_arrange_new) {
+        /* 3.1d-1d-3b: pyvm's arrangement, once per traversal, its plan
+         * run item by item; one that cannot be made here (-1) is probed */
+        struct act_sq_s *q = act_sq_of(r, L->node, 0);
+        if (q && r->sq_peek) return q->at < q->pl.n ? q->pl.p[q->at] : ACT_NONE;
+        if (q) return act_sq_pop(r, q);
+        uint32_t at = 0;   /* the frame's instance, else the first */
         for (uint32_t g = 0, j = 0; g < pk->n_infer; g++, j += 2 + b[j + 1])
             if (b[j] == inst) at = j;
         act_plan_t pl = {0};
         int rc = -1;
         for (int growth = 0; growth < 2; growth++) {
+            act_plan_free(&pl);
             rc = act_arrange_in(L, cpk, ci, en, pin_var, pin_val, npin, seed, b[at],
                                 b + at + 2, b[at + 1], growth, &pl);
             if (rc != 4) break;   /* DVS_ARR_SOLVE_DEEPER: by path */
         }
-        act_plan_dump(&pl, L->node, rc);
+        if (getenv("ZBC_SHAPE_DUMP")) act_plan_dump(&pl, L->node, rc);
+        if (rc >= 0) {
+            if (rc != 0) act_plan_free(&pl);   /* none: pyvm says so, no probe */
+            if (r->sq_peek) {
+                uint32_t p = pl.n ? pl.p[0] : ACT_NONE;
+                act_plan_free(&pl);
+                return p;
+            }
+            q = act_sq_of(r, L->node, 1);
+            if (!q) { act_plan_free(&pl); return ACT_NONE; }
+            q->pl = pl;
+            return act_sq_pop(r, q);
+        }
         act_plan_free(&pl);
     }
     uint32_t *left = (uint32_t *)calloc(2 * a->n_nodes + 2, sizeof(uint32_t));
@@ -2795,7 +2872,9 @@ static int act_select_unfed(interp_locals_t *L, uint32_t member, uint32_t ci,
     memcpy(b8, r->infer_on, nn); memcpy(b8 + nn, r->infer_tried, nn);
     uint32_t n_bpin = r->n_bpin, node = L->node;
     L->node = member;
+    r->sq_peek = 1;   /* pyvm _blocked restores the arrangements */
     uint32_t p = act_shape_next(L, spk, 0, pk, ci, en, pin_var, pin_val, npin);
+    r->sq_peek = 0;
     L->node = node;
     r->n_bpin = n_bpin;
     memcpy(r->infer_on, b8, nn); memcpy(r->infer_tried, b8 + nn, nn);
@@ -2827,6 +2906,12 @@ static int act_pick(interp_locals_t *L, uint32_t ci, const uint8_t *en,
         if (v->node == node && v->slot == pk->sel_slot) sel = i;
     }
     if (sel == ACT_NONE) return ZBC_ERR_SOLVE_FAIL;
+    if (act_sq_pending(r, node)) {
+        /* pyvm G4b: the rest of its arrangement runs first (not yet
+         * dropped inside an atomic block, 3.1d-2) */
+        uint32_t p = act_sq_pop(r, act_sq_of(r, node, 0));
+        if (p != ACT_NONE) { r->infer_run = p; return ACT_INFER_RUN; }
+    }
     /* the pick's pools, distinct and sorted */
     uint32_t np = 0, *pools = (uint32_t *)calloc(pk->n_pools + 1, sizeof(uint32_t));
     uint32_t *perm = (uint32_t *)calloc(r->n_bobj + 1, sizeof(uint32_t));
@@ -3572,6 +3657,7 @@ committed:
     for (uint32_t i = 0; i < r->n_bpin;)   /* its pins are spent */
         if (r->bpin[i].node == node) r->bpin[i] = r->bpin[--r->n_bpin];
         else i++;
+    act_sq_drop(r, node);
     if (node == 0) {
         /* The root's solve chose each state pool's initial object. */
         for (uint32_t p = 0; p < a->n_pools; p++) {
