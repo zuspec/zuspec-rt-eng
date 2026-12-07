@@ -219,7 +219,13 @@ void zbc_ev_null(zbc_ev_sink_t *s) { buf_byte(&s->rec, T_NULL); }
 void zbc_ev_bool(zbc_ev_sink_t *s, int v) { buf_byte(&s->rec, v ? T_TRUE : T_FALSE); }
 
 void zbc_ev_end(zbc_ev_sink_t *s) {
-    zbc_ev_map(s, 0);   /* no extras */
+    if (s->clock) {
+        zbc_ev_map(s, 1);
+        zbc_ev_key(s, "t");
+        zbc_ev_uint(s, __atomic_load_n(s->clock, __ATOMIC_RELAXED));
+    } else {
+        zbc_ev_map(s, 0);   /* no extras */
+    }
     zbc_ev_buf_t *f = &s->frame;
     f->len = 0;
     buf_uvarint(f, s->rec.len);
