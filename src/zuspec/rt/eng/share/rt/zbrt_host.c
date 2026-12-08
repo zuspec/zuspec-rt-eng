@@ -2223,7 +2223,7 @@ static int obj_new_root(zbrt_t *e, const char *type, uint64_t seed) {
         }
         return rc;
     }
-    zbrt_obj_t o = {OBJ_ROOT, own, strdup(""), 0, seed, NULL, NULL, 0, 0xFFFFFFFFu, NULL, 0, NULL};
+    zbrt_obj_t o = {OBJ_ROOT, own, strdup(""), 0, seed, NULL, NULL, 0, 0xFFFFFFFFu, NULL, 0, {0}};
     int h = obj_add(e, &o);
     if (h > 0) e->root_h = (uint32_t)h;
     return h;
@@ -2240,7 +2240,7 @@ static int obj_new_action(zbrt_t *e, const char *type, zbrt_obj_t *parent, uint6
     }
     const char *qn = en->qname ? zbc_image_str(&e->img, en->qname) : NULL;
     zbrt_obj_t o = {OBJ_ACTION, strdup(qn && qn[0] ? qn : type), strdup(parent->path),
-                    parent->comp, seed, en, NULL, 0, 0xFFFFFFFFu, NULL, 0, NULL};
+                    parent->comp, seed, en, NULL, 0, 0xFFFFFFFFu, NULL, 0, {0}};
     const zbc_act *a = e->img.acttab ? zbc_image_act(&e->img, en->coro) : NULL;
     if (parent->comp != 0 || parent->kind == OBJ_COMP) {
         /* pyvm _place: one of its root node's candidate instances. Without
@@ -2306,7 +2306,7 @@ int zbrt_sub(zbrt_t *e, int64_t parent, const char *path) {
     for (uint32_t i = 0; i < ni; i++) {
         if (strcmp(q_inst(e, i, 0), full) != 0) continue;
         zbrt_obj_t o = {OBJ_COMP, strdup(q_inst(e, i, 1)), full, i, p->seed,
-                        NULL, NULL, 0, 0xFFFFFFFFu, NULL, 0, NULL};
+                        NULL, NULL, 0, 0xFFFFFFFFu, NULL, 0, {0}};
         int h = obj_add(e, &o);
         if (h <= 0) { free(o.type); free(full); }
         return h;
